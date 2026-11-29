@@ -950,6 +950,39 @@ public class MainActivity extends Activity {
         loadProviderCatalog(true);
     }
 
+    private java.io.File mediaCatalogCacheFile(boolean series) {
+        String type = series ? "series" : "movies";
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest((providerServer + "|" + providerUser + "|" + type).getBytes(StandardCharsets.UTF_8));
+            StringBuilder key = new StringBuilder(); for (byte b : digest) key.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            return new java.io.File(getFilesDir(), type + "_catalog_" + key + ".json");
+        } catch (Exception e) { return new java.io.File(getFilesDir(), type + "_catalog.json"); }
+    }
+
+    private void writeMediaCatalogCache(ArrayList<String[]> items, boolean series) {
+        try {
+            JSONArray list = new JSONArray();
+            for (String[] item : items) { JSONObject row = new JSONObject(); row.put("name", item[0]); row.put("category", item[1]); row.put("logo", item[3]); row.put("extension", item[4]); row.put("id", item.length > 5 ? item[5] : (series ? item[2] : "")); list.put(row); }
+            try (java.io.FileWriter writer = new java.io.FileWriter(mediaCatalogCacheFile(series))) { writer.write(list.toString()); }
+        } catch (Exception ignored) { }
+    }
+
+    private boolean readMediaCatalogCache(ArrayList<String[]> items, boolean series) {
+        java.io.File file = mediaCatalogCacheFile(series); if (!file.exists()) return false;
+        try {
+            StringBuilder json = new StringBuilder();
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(file))) { String line; while ((line = reader.readLine()) != null) json.append(line); }
+            JSONArray list = new JSONArray(json.toString());
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject row = list.optJSONObject(i); if (row == null) continue;
+                String id = row.optString("id", ""); if (id.isEmpty()) continue;
+                String ext = row.optString("extension", "mp4");
+                String url = series ? id : providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
+                items.add(new String[]{row.optString("name", "Untitled"), row.optString("category", ""), url, row.optString("logo", ""), ext, id});
+            }
+            return !items.isEmpty();
+        } catch (Exception e) { items.clear(); return false; }
+    }
     private void loadProviderCatalog(boolean series) {
         String section = series ? "SERIES" : "MOVIES";
         LinearLayout root = createRoot(section);
@@ -965,6 +998,9 @@ public class MainActivity extends Activity {
             try {
                 String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
                 String action = series ? "get_series" : "get_vod_streams";
+                long savedAt = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
+                boolean loadedFromCache = readMediaCatalogCache(items, series) && System.currentTimeMillis() - savedAt < catalogueRefreshInterval();
+                if (!loadedFromCache) {
                 JSONArray list = new JSONArray(httpGet(providerServer + "/player_api.php" + credentials + "&action=" + action));
                 for (int i = 0; i < list.length(); i++) {
                     JSONObject item = list.optJSONObject(i);
@@ -978,7 +1014,10 @@ public class MainActivity extends Activity {
                     if (ext.isEmpty() || "null".equalsIgnoreCase(ext)) ext = "mp4";
                     String url = series ? id : providerServer + "/movie/" + pathPart(providerUser) + "/"
                         + pathPart(providerPass) + "/" + id + "." + ext;
-                    items.add(new String[]{name, category, url, logo, ext});
+                    items.add(new String[]{name, category, url, logo, ext, id});
+                }
+                writeMediaCatalogCache(items, series);
+                getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit().putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
                 }
             } catch (Exception e) {
                 problem = safeError(e);
