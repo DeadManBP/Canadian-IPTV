@@ -97,6 +97,52 @@ public class MainActivity extends Activity {
     }
 
 
+    private static final long[] REFRESH_INTERVALS = {
+        60L * 60L * 1000L, 3L * 60L * 60L * 1000L, 6L * 60L * 60L * 1000L,
+        12L * 60L * 60L * 1000L, 24L * 60L * 60L * 1000L, Long.MAX_VALUE
+    };
+    private static final String[] REFRESH_LABELS = {
+        "Every 1 hour", "Every 3 hours", "Every 6 hours", "Every 12 hours",
+        "Every 24 hours", "Manual refresh only"
+    };
+
+    private void showSettings() {
+        LinearLayout root = createRoot("SETTINGS");
+        LinearLayout page = pageContent(root);
+        addPageHeader(page, "APP SETTINGS", "Settings", "Control how often your provider catalogues are checked for changes.");
+        android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        int selected = Math.max(0, Math.min(5, prefs.getInt("catalog_refresh_choice", 2)));
+        TextView interval = text("Catalogue refresh: " + REFRESH_LABELS[selected], 16, WHITE, true);
+        interval.setPadding(dp(14), dp(16), dp(14), dp(16));
+        interval.setBackground(round(PANEL, 10));
+        LinearLayout.LayoutParams ip = params(-1, -2); ip.topMargin = dp(18); page.addView(interval, ip);
+        interval.setFocusable(true);
+        interval.setOnClickListener(v -> {
+            int current = Math.max(0, Math.min(5, prefs.getInt("catalog_refresh_choice", 2)));
+            new AlertDialog.Builder(this).setTitle("Catalogue refresh interval")
+                .setSingleChoiceItems(REFRESH_LABELS, current, (dialog, which) -> {
+                    prefs.edit().putInt("catalog_refresh_choice", which).apply();
+                    interval.setText("Catalogue refresh: " + REFRESH_LABELS[which]); dialog.dismiss();
+                }).setNegativeButton("CANCEL", null).show();
+        });
+        TextView refresh = actionCard("↻   REFRESH CATALOGUES NOW", true);
+        LinearLayout.LayoutParams rp = params(-1, 48); rp.topMargin = dp(14); page.addView(refresh, rp);
+        refresh.setOnClickListener(v -> {
+            prefs.edit().putLong("catalog_last_refresh", 0L).apply();
+            providerChannelCache = null;
+            new AlertDialog.Builder(this).setTitle("Refresh scheduled")
+                .setMessage("The next time you open Live TV, Movies or Series, the app will download the latest catalogue.")
+                .setPositiveButton("OK", null).show();
+        });
+        TextView note = text("Saved catalogues stay on this TV between app launches. The default refresh interval is every 6 hours.", 13, MUTED, false);
+        LinearLayout.LayoutParams np = params(-1, -2); np.topMargin = dp(14); page.addView(note, np);
+        setContentView(root); focusFirst(root);
+    }
+
+    private long catalogueRefreshInterval() {
+        int choice = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getInt("catalog_refresh_choice", 2);
+        return REFRESH_INTERVALS[Math.max(0, Math.min(5, choice))];
+    }
     private void showProviderLogin() {
         LinearLayout root = createRoot("PROVIDER");
         LinearLayout page = pageContent(root);
@@ -547,6 +593,7 @@ public class MainActivity extends Activity {
         addRailItem(rail, "▤   MOVIES", selected.equals("MOVIES"), this::showMovies);
         addRailItem(rail, "▥   SERIES", selected.equals("SERIES"), this::showSeries);
         addRailItem(rail, "★   FAVOURITES", selected.equals("FAVOURITES"), this::showFavourites);
+        addRailItem(rail, "⚙   SETTINGS", selected.equals("SETTINGS"), this::showSettings);
         View spacer = new View(this);
         rail.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
         rail.addView(text("FREE TV  •  0.3 PREVIEW", 9, MUTED, true));
