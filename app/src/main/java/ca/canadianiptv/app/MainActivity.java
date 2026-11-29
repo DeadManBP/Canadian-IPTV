@@ -330,11 +330,18 @@ public class MainActivity extends Activity {
 
     // Share one provider download between Live TV and TV Guide. Refresh after ten minutes.
     private synchronized ProviderChannelData loadProviderChannelData() throws Exception {
-        String cacheKey = providerServer + "|" + providerUser + "|" + providerPass;
+        String cacheKey = providerServer + "|" + providerUser;
         long now = System.currentTimeMillis();
         if (providerChannelCache != null && cacheKey.equals(providerChannelCacheKey)
-                && now - providerChannelCacheTime < 10L * 60L * 1000L) {
-            return providerChannelCache;
+                && now - providerChannelCacheTime < catalogueRefreshInterval()) return providerChannelCache;
+        if (providerChannelCache == null || !cacheKey.equals(providerChannelCacheKey)) {
+            ProviderChannelData disk = readProviderChannelCache();
+            if (disk != null) {
+                providerChannelCache = disk;
+                providerChannelCacheKey = cacheKey;
+                providerChannelCacheTime = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong("live_catalog_saved_at", 0L);
+                if (now - providerChannelCacheTime < catalogueRefreshInterval()) return disk;
+            }
         }
 
         LinkedHashMap<String, String> categories = new LinkedHashMap<>();
@@ -364,13 +371,57 @@ public class MainActivity extends Activity {
             String categoryId = item.optString("category_id", "");
             if (!categoryId.isEmpty() && !categories.containsKey(categoryId)) categories.put(categoryId, "Other");
             String url = providerServer + "/live/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
-            channels.add(new String[]{name, categoryId, url, item.optString("stream_icon", ""), id});
+            channels.add(new String[]{name, categoryId, url, item.optString("stream_icon", ""), id, ext});
         }
         channels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
         providerChannelCache = new ProviderChannelData(channels, categories);
         providerChannelCacheKey = cacheKey;
         providerChannelCacheTime = now;
+        writeProviderChannelCache(providerChannelCache);
+        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit().putLong("live_catalog_saved_at", now).apply();
         return providerChannelCache;
+    }
+
+    private java.io.File providerCacheFile() {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest((providerServer + "|" + providerUser).getBytes(StandardCharsets.UTF_8));
+            StringBuilder key = new StringBuilder();
+            for (byte b : digest) key.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            return new java.io.File(getFilesDir(), "live_catalog_" + key + ".json");
+        } catch (Exception e) { return new java.io.File(getFilesDir(), "live_catalog.json"); }
+    }
+
+    private void writeProviderChannelCache(ProviderChannelData data) {
+        try {
+            JSONObject root = new JSONObject(); JSONArray categories = new JSONArray(); JSONArray channels = new JSONArray();
+            for (java.util.Map.Entry<String, String> entry : data.categories.entrySet()) {
+                JSONObject item = new JSONObject(); item.put("id", entry.getKey()); item.put("name", entry.getValue()); categories.put(item);
+            }
+            for (String[] channel : data.channels) {
+                JSONObject item = new JSONObject(); item.put("name", channel[0]); item.put("category", channel[1]);
+                item.put("logo", channel[3]); item.put("id", channel[4]); item.put("extension", channel.length > 5 ? channel[5] : "ts"); channels.put(item);
+            }
+            root.put("categories", categories); root.put("channels", channels);
+            try (java.io.FileWriter writer = new java.io.FileWriter(providerCacheFile())) { writer.write(root.toString()); }
+        } catch (Exception ignored) { }
+    }
+
+    private ProviderChannelData readProviderChannelCache() {
+        java.io.File file = providerCacheFile(); if (!file.exists()) return null;
+        try {
+            StringBuilder json = new StringBuilder();
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(file))) { String line; while ((line = reader.readLine()) != null) json.append(line); }
+            JSONObject root = new JSONObject(json.toString()); LinkedHashMap<String, String> categories = new LinkedHashMap<>();
+            JSONArray categoryList = root.optJSONArray("categories");
+            if (categoryList != null) for (int i = 0; i < categoryList.length(); i++) { JSONObject item = categoryList.optJSONObject(i); if (item != null) categories.put(item.optString("id"), item.optString("name")); }
+            ArrayList<String[]> channels = new ArrayList<>(); JSONArray list = root.optJSONArray("channels");
+            if (list != null) for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i); if (item == null) continue; String id = item.optString("id", ""); if (id.isEmpty()) continue;
+                String ext = item.optString("extension", "ts"); String url = providerServer + "/live/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
+                channels.add(new String[]{item.optString("name", "Unnamed channel"), item.optString("category", ""), url, item.optString("logo", ""), id, ext});
+            }
+            return channels.isEmpty() ? null : new ProviderChannelData(channels, categories);
+        } catch (Exception e) { return null; }
     }
 
     private void showProviderLiveTv() {
