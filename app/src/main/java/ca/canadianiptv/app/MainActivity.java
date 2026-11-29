@@ -65,6 +65,7 @@ public class MainActivity extends Activity {
     private final java.util.Map<String, String> favouriteUrls = new java.util.LinkedHashMap<>();
     private final ExecutorService imageExecutor = Executors.newFixedThreadPool(3);
     private final ExecutorService epgExecutor = Executors.newFixedThreadPool(3);
+    private final ExecutorService catalogRefreshExecutor = Executors.newSingleThreadExecutor();
     private String providerServer = "";
     private String providerUser = "";
     private String providerPass = "";
@@ -336,24 +337,72 @@ public class MainActivity extends Activity {
     private String providerChannelCacheKey = "";
     private long providerChannelCacheTime = 0L;
 
-    // Share one provider download between Live TV and TV Guide. Refresh after ten minutes.
-    private synchronized ProviderChannelData loadProviderChannelData() throws Exception {
+    // Return saved channel data immediately. Refresh expired data on a separate worker.
+    private volatile boolean providerRefreshRunning = false;
+
+    private ProviderChannelData loadProviderChannelData() throws Exception {
         String cacheKey = providerServer + "|" + providerUser;
         long now = System.currentTimeMillis();
-        if (providerChannelCache != null && cacheKey.equals(providerChannelCacheKey)
-                && now - providerChannelCacheTime < catalogueRefreshInterval()) return providerChannelCache;
-        if (providerChannelCache == null || !cacheKey.equals(providerChannelCacheKey)) {
+        long refreshInterval = catalogueRefreshInterval();
+
+        synchronized (this) {
+            if (providerChannelCache != null && cacheKey.equals(providerChannelCacheKey)) {
+                if (now - providerChannelCacheTime >= refreshInterval) {
+                    scheduleProviderChannelRefresh(cacheKey);
+                }
+                return providerChannelCache;
+            }
+
             ProviderChannelData disk = readProviderChannelCache();
             if (disk != null) {
                 providerChannelCache = disk;
                 providerChannelCacheKey = cacheKey;
-                providerChannelCacheTime = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong("live_catalog_saved_at", 0L);
-                // Always show the saved catalogue immediately, even when its refresh interval has elapsed.
-                // A slow provider should not leave the TV Guide or Live TV blank at startup.
+                providerChannelCacheTime = getSharedPreferences("canadian_iptv", MODE_PRIVATE)
+                    .getLong("live_catalog_saved_at", 0L);
+                if (providerChannelCacheTime <= 0L || now - providerChannelCacheTime >= refreshInterval) {
+                    scheduleProviderChannelRefresh(cacheKey);
+                }
                 return disk;
             }
         }
 
+        // First-ever load has no saved catalogue, so it must contact the provider.
+        ProviderChannelData downloaded = downloadProviderChannelData();
+        synchronized (this) {
+            providerChannelCache = downloaded;
+            providerChannelCacheKey = cacheKey;
+            providerChannelCacheTime = System.currentTimeMillis();
+        }
+        return downloaded;
+    }
+
+    private void scheduleProviderChannelRefresh(String expectedCacheKey) {
+        synchronized (this) {
+            if (providerRefreshRunning) return;
+            providerRefreshRunning = true;
+        }
+        catalogRefreshExecutor.execute(() -> {
+            try {
+                if (!(providerServer + "|" + providerUser).equals(expectedCacheKey)) return;
+                ProviderChannelData refreshed = downloadProviderChannelData();
+                synchronized (MainActivity.this) {
+                    if ((providerServer + "|" + providerUser).equals(expectedCacheKey)) {
+                        providerChannelCache = refreshed;
+                        providerChannelCacheKey = expectedCacheKey;
+                        providerChannelCacheTime = System.currentTimeMillis();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Keep the last good catalogue if the provider is temporarily unavailable.
+            } finally {
+                synchronized (MainActivity.this) {
+                    providerRefreshRunning = false;
+                }
+            }
+        });
+    }
+
+    private ProviderChannelData downloadProviderChannelData() throws Exception {
         LinkedHashMap<String, String> categories = new LinkedHashMap<>();
         String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
         try {
@@ -384,12 +433,12 @@ public class MainActivity extends Activity {
             channels.add(new String[]{name, categoryId, url, item.optString("stream_icon", ""), id, ext});
         }
         channels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
-        providerChannelCache = new ProviderChannelData(channels, categories);
-        providerChannelCacheKey = cacheKey;
-        providerChannelCacheTime = now;
-        writeProviderChannelCache(providerChannelCache);
-        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit().putLong("live_catalog_saved_at", now).apply();
-        return providerChannelCache;
+        ProviderChannelData data = new ProviderChannelData(channels, categories);
+        writeProviderChannelCache(data);
+        long savedAt = System.currentTimeMillis();
+        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+            .putLong("live_catalog_saved_at", savedAt).apply();
+        return data;
     }
 
     private java.io.File providerCacheFile() {
