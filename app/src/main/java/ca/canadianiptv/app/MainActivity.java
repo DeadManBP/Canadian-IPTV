@@ -434,10 +434,10 @@ public class MainActivity extends Activity {
         }
         channels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
         ProviderChannelData data = new ProviderChannelData(channels, categories);
-        writeProviderChannelCache(data);
-        long savedAt = System.currentTimeMillis();
-        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-            .putLong("live_catalog_saved_at", savedAt).apply();
+        if (writeProviderChannelCache(data)) {
+            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                .putLong("live_catalog_saved_at", System.currentTimeMillis()).apply();
+        }
         return data;
     }
 
@@ -450,7 +450,9 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return new java.io.File(getFilesDir(), "live_catalog.json"); }
     }
 
-    private void writeProviderChannelCache(ProviderChannelData data) {
+    private boolean writeProviderChannelCache(ProviderChannelData data) {
+        java.io.File target = providerCacheFile();
+        java.io.File temp = new java.io.File(target.getParentFile(), target.getName() + ".tmp");
         try {
             JSONObject root = new JSONObject(); JSONArray categories = new JSONArray(); JSONArray channels = new JSONArray();
             for (java.util.Map.Entry<String, String> entry : data.categories.entrySet()) {
@@ -461,8 +463,13 @@ public class MainActivity extends Activity {
                 item.put("logo", channel[3]); item.put("id", channel[4]); item.put("extension", channel.length > 5 ? channel[5] : "ts"); channels.put(item);
             }
             root.put("categories", categories); root.put("channels", channels);
-            try (java.io.FileWriter writer = new java.io.FileWriter(providerCacheFile())) { writer.write(root.toString()); }
-        } catch (Exception ignored) { }
+            try (java.io.FileWriter writer = new java.io.FileWriter(temp)) { writer.write(root.toString()); writer.flush(); }
+            if (target.exists() && !target.delete()) return false;
+            return temp.renameTo(target);
+        } catch (Exception ignored) {
+            if (temp.exists()) temp.delete();
+            return false;
+        }
     }
 
     private ProviderChannelData readProviderChannelCache() {
@@ -1074,12 +1081,23 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return new java.io.File(getFilesDir(), type + "_catalog.json"); }
     }
 
-    private void writeMediaCatalogCache(ArrayList<String[]> items, boolean series) {
+    private boolean writeMediaCatalogCache(ArrayList<String[]> items, boolean series) {
+        java.io.File target = mediaCatalogCacheFile(series);
+        java.io.File temp = new java.io.File(target.getParentFile(), target.getName() + ".tmp");
         try {
             JSONArray list = new JSONArray();
-            for (String[] item : items) { JSONObject row = new JSONObject(); row.put("name", item[0]); row.put("category", item[1]); row.put("logo", item[3]); row.put("extension", item[4]); row.put("id", item.length > 5 ? item[5] : (series ? item[2] : "")); list.put(row); }
-            try (java.io.FileWriter writer = new java.io.FileWriter(mediaCatalogCacheFile(series))) { writer.write(list.toString()); }
-        } catch (Exception ignored) { }
+            for (String[] item : items) {
+                JSONObject row = new JSONObject(); row.put("name", item[0]); row.put("category", item[1]);
+                row.put("logo", item[3]); row.put("extension", item[4]);
+                row.put("id", item.length > 5 ? item[5] : (series ? item[2] : "")); list.put(row);
+            }
+            try (java.io.FileWriter writer = new java.io.FileWriter(temp)) { writer.write(list.toString()); writer.flush(); }
+            if (target.exists() && !target.delete()) return false;
+            return temp.renameTo(target);
+        } catch (Exception ignored) {
+            if (temp.exists()) temp.delete();
+            return false;
+        }
     }
 
     private boolean readMediaCatalogCache(ArrayList<String[]> items, boolean series) {
@@ -1134,8 +1152,10 @@ public class MainActivity extends Activity {
                         + pathPart(providerPass) + "/" + id + "." + ext;
                     items.add(new String[]{name, category, url, logo, ext, id});
                 }
-                writeMediaCatalogCache(items, series);
-                getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit().putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
+                if (writeMediaCatalogCache(items, series)) {
+                    getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                        .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
+                }
                 }
             } catch (Exception e) {
                 problem = safeError(e);
