@@ -566,17 +566,22 @@ public class MainActivity extends Activity {
     }
 
     private void showHome() {
+        boolean providerConnected = !providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty();
         LinearLayout root = createRoot("HOME");
         LinearLayout page = pageContent(root);
-        addPageHeader(page, "HOME", "Welcome to Canadian IPTV", "Free Canadian channels, plus movies and series.");
+        addPageHeader(page, "HOME", "Welcome to Canadian IPTV",
+            providerConnected ? "Your IPTV provider and free Canadian channels are ready." : "Free Canadian channels, plus movies and series.");
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams sp = params(-1, 92);
         sp.topMargin = dp(18);
         page.addView(stats, sp);
-        addStat(stats, "PLAYLISTS", "1", "Free Canadian playlist");
-        addStat(stats, "CHANNELS", "CAN", "Canadian channels");
-        addStat(stats, "CONNECTION", "DEMO", "No login required");
+        addStat(stats, "PLAYLISTS", providerConnected ? "2" : "1",
+            providerConnected ? "Provider + free Canadian" : "Free Canadian playlist");
+        addStat(stats, "CHANNELS", providerConnected ? "IPTV" : "CAN",
+            providerConnected ? "Provider catalogue" : "Canadian channels");
+        addStat(stats, "CONNECTION", providerConnected ? "CONNECTED" : "DEMO",
+            providerConnected ? "Provider account saved" : "No provider login");
 
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.VERTICAL);
@@ -586,28 +591,39 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams hp = params(-1, -2);
         hp.topMargin = dp(16);
         page.addView(hero, hp);
-        TextView eyebrow = text("FREE CANADIAN TV", 11, RED, true);
+        TextView eyebrow = text(providerConnected ? "YOUR IPTV PROVIDER" : "FREE CANADIAN TV", 11, RED, true);
         eyebrow.setLetterSpacing(0.14f);
         hero.addView(eyebrow);
-        TextView title = text("Your Canadian channels", 24, WHITE, true);
+        TextView title = text(providerConnected ? "Your provider channels" : "Your Canadian channels", 24, WHITE, true);
         LinearLayout.LayoutParams tp = params(-1, -2);
         tp.topMargin = dp(6);
         hero.addView(title, tp);
-        TextView body = text("Browse free Canadian streams from a community-maintained playlist. Demo streams remain available for playback testing.", 14, MUTED, false);
+        TextView body = text(providerConnected
+            ? "Your provider login is saved on this TV. Open Live TV, Movies, Series or the TV Guide to browse your subscription."
+            : "Browse free Canadian streams from a community-maintained playlist. Demo streams remain available for playback testing.", 14, MUTED, false);
         LinearLayout.LayoutParams bp = params(-1, -2);
         bp.topMargin = dp(5);
         hero.addView(body, bp);
-        TextView live = actionCard("▶   OPEN CANADIAN LIVE TV", true);
-        LinearLayout.LayoutParams lp = params(250, 44);
+        TextView live = actionCard(providerConnected ? "▶   OPEN PROVIDER LIVE TV" : "▶   OPEN CANADIAN LIVE TV", true);
+        LinearLayout.LayoutParams lp = params(280, 44);
         lp.topMargin = dp(12);
         hero.addView(live, lp);
-        live.setOnClickListener(v -> showLiveTv());
-        TextView provider = actionCard("▣   CONNECT YOUR IPTV PROVIDER", true);
+        live.setOnClickListener(v -> { if (providerConnected) showProviderLiveTv(); else showLiveTv(); });
+        TextView provider = actionCard(providerConnected ? "▣   MANAGE PROVIDER LOGIN" : "▣   CONNECT YOUR IPTV PROVIDER", true);
         LinearLayout.LayoutParams providerParams = params(300, 44);
         providerParams.topMargin = dp(14);
         page.addView(provider, providerParams);
         provider.setOnClickListener(v -> showProviderLogin());
-        TextView note = text("Free streams can change, go offline or be restricted by location.", 12, MUTED, false);
+        if (providerConnected) {
+            TextView free = actionCard("▶   OPEN FREE CANADIAN TV", false);
+            LinearLayout.LayoutParams freeParams = params(280, 42);
+            freeParams.topMargin = dp(8);
+            page.addView(free, freeParams);
+            free.setOnClickListener(v -> showLiveTv());
+        }
+        TextView note = text(providerConnected
+            ? "Two sources available: your provider account and the free Canadian playlist."
+            : "Free streams can change, go offline or be restricted by location.", 12, MUTED, false);
         LinearLayout.LayoutParams np = params(-1, -2);
         np.topMargin = dp(12);
         page.addView(note, np);
