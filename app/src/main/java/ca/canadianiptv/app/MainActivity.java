@@ -132,10 +132,14 @@ public class MainActivity extends Activity {
         TextView refresh = actionCard("↻   REFRESH CATALOGUES NOW", true);
         LinearLayout.LayoutParams rp = params(-1, 48); rp.topMargin = dp(14); page.addView(refresh, rp);
         refresh.setOnClickListener(v -> {
-            prefs.edit().putLong("catalog_last_refresh", 0L).apply();
+            prefs.edit().putLong("live_catalog_saved_at", 0L)
+                .putLong("movies_catalog_saved_at", 0L)
+                .putLong("series_catalog_saved_at", 0L).apply();
             providerChannelCache = null;
-            new AlertDialog.Builder(this).setTitle("Refresh scheduled")
-                .setMessage("The next time you open Live TV, Movies or Series, the app will download the latest catalogue.")
+            providerChannelCacheKey = "";
+            providerChannelCacheTime = 0L;
+            new AlertDialog.Builder(this).setTitle("Catalogues marked for refresh")
+                .setMessage("The next time you open Live TV, Movies or Series, the app will download fresh catalogue data.")
                 .setPositiveButton("OK", null).show();
         });
         TextView note = text("Saved catalogues stay on this TV between app launches. The default refresh interval is every 6 hours.", 13, MUTED, false);
@@ -672,7 +676,10 @@ public class MainActivity extends Activity {
         addRailItem(rail, "⚙   SETTINGS", selected.equals("SETTINGS"), this::showSettings);
         View spacer = new View(this);
         rail.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
-        rail.addView(text("FREE TV  •  0.3 PREVIEW", 9, MUTED, true));
+        addRailItem(rail, "⏻   EXIT APP", false, this::confirmExitApp);
+        LinearLayout.LayoutParams footerParams = params(-1, -2);
+        footerParams.topMargin = dp(12);
+        rail.addView(text("FREE TV  •  0.3 PREVIEW", 9, MUTED, true), footerParams);
         return root;
     }
 
@@ -1591,6 +1598,19 @@ public class MainActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    private void confirmExitApp() {
+        new AlertDialog.Builder(this).setTitle("Exit Canadian IPTV?")
+            .setMessage("Close the app and stop playback?")
+            .setNegativeButton("CANCEL", null)
+            .setPositiveButton("EXIT", (dialog, which) -> {
+                playerOpen = false;
+                if (activePlayerView != null) activePlayerView.setPlayer(null);
+                if (activePlayer != null) { activePlayer.release(); activePlayer = null; }
+                activePlayerView = null;
+                finish();
+            }).show();
     }
 
     private void setNavigationRailHidden(boolean hidden) {
