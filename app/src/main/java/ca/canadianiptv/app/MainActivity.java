@@ -70,6 +70,9 @@ public class MainActivity extends Activity {
     private ExoPlayer activePlayer;
     private PlayerView activePlayerView;
     private boolean playerOpen = false;
+    private LinearLayout activeRoot;
+    private LinearLayout navigationRail;
+    private boolean navigationRailHidden = false;
     private String providerSelectedCategory = "";
     private int providerCurrentPage = 0;
     private String lastPlayedChannelName = "";
@@ -637,7 +640,10 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setBackgroundColor(BG);
+        activeRoot = root;
+        navigationRailHidden = false;
         LinearLayout rail = new LinearLayout(this);
+        navigationRail = rail;
         rail.setOrientation(LinearLayout.VERTICAL);
         rail.setPadding(dp(16), dp(14), dp(16), dp(20));
         rail.setBackgroundColor(Color.rgb(18, 22, 29));
@@ -1576,7 +1582,21 @@ public class MainActivity extends Activity {
             else showHome();
             return;
         }
+        if (activeRoot != null && navigationRail != null) {
+            setNavigationRailHidden(!navigationRailHidden);
+            return;
+        }
         super.onBackPressed();
+    }
+
+    private void setNavigationRailHidden(boolean hidden) {
+        if (activeRoot == null || navigationRail == null || navigationRailHidden == hidden) return;
+        navigationRailHidden = hidden;
+        if (hidden) {
+            activeRoot.removeView(navigationRail);
+        } else {
+            activeRoot.addView(navigationRail, 0, new LinearLayout.LayoutParams(dp(205), -1));
+        }
     }
 
     private void openLiveTvTab() {
