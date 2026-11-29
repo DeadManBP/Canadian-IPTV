@@ -340,7 +340,9 @@ public class MainActivity extends Activity {
                 providerChannelCache = disk;
                 providerChannelCacheKey = cacheKey;
                 providerChannelCacheTime = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong("live_catalog_saved_at", 0L);
-                if (now - providerChannelCacheTime < catalogueRefreshInterval()) return disk;
+                // Always show the saved catalogue immediately, even when its refresh interval has elapsed.
+                // A slow provider should not leave the TV Guide or Live TV blank at startup.
+                return disk;
             }
         }
 
@@ -874,14 +876,48 @@ public class MainActivity extends Activity {
                             rowParams.topMargin = dp(5);
                             rows.addView(row, rowParams);
                             LinearLayout channelInfo = new LinearLayout(MainActivity.this);
-                            channelInfo.setOrientation(LinearLayout.VERTICAL);
-                            row.addView(channelInfo, new LinearLayout.LayoutParams(dp(178), -2));
-                            channelInfo.addView(text(channel[0], 13, WHITE, true));
+                            channelInfo.setOrientation(LinearLayout.HORIZONTAL);
+                            channelInfo.setGravity(Gravity.CENTER_VERTICAL);
+                            row.addView(channelInfo, new LinearLayout.LayoutParams(dp(205), -2));
+                            TextView logo = text(channelInitials(channel[0]), 12, WHITE, true);
+                            logo.setGravity(Gravity.CENTER);
+                            logo.setBackground(round(PANEL_LIGHT, 7));
+                            channelInfo.addView(logo, params(42, 42));
+                            String logoUrl = channel[3];
+                            if (logoUrl != null && !logoUrl.trim().isEmpty()) {
+                                logo.setTag(logoUrl);
+                                imageExecutor.execute(() -> {
+                                    try {
+                                        HttpURLConnection conn = (HttpURLConnection) new URL(logoUrl).openConnection();
+                                        conn.setConnectTimeout(5000);
+                                        conn.setReadTimeout(7000);
+                                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 CanadianIPTV/0.4");
+                                        Bitmap bitmap;
+                                        try (java.io.InputStream stream = conn.getInputStream()) {
+                                            bitmap = BitmapFactory.decodeStream(stream);
+                                        } finally { conn.disconnect(); }
+                                        if (bitmap != null) runOnUiThread(() -> {
+                                            if (logoUrl.equals(logo.getTag())) {
+                                                logo.setText("");
+                                                logo.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(), bitmap));
+                                            }
+                                        });
+                                    } catch (Exception ignored) { }
+                                });
+                            }
+                            LinearLayout channelText = new LinearLayout(MainActivity.this);
+                            channelText.setOrientation(LinearLayout.VERTICAL);
+                            LinearLayout.LayoutParams channelTextParams = new LinearLayout.LayoutParams(0, -2, 1);
+                            channelTextParams.leftMargin = dp(8);
+                            channelInfo.addView(channelText, channelTextParams);
+                            TextView channelName = text(channel[0], 12, WHITE, true);
+                            channelName.setMaxLines(2);
+                            channelText.addView(channelName);
                             TextView watch = actionCard("WATCH", true);
                             watch.setTextSize(10);
-                            LinearLayout.LayoutParams watchParams = params(78, 34);
+                            LinearLayout.LayoutParams watchParams = params(92, 36);
                             watchParams.topMargin = dp(4);
-                            channelInfo.addView(watch, watchParams);
+                            channelText.addView(watch, watchParams);
                             watch.setOnClickListener(v -> playDemo(channel[0], channel[2]));
                             TextView now = text("Loading…", 12, MUTED, false);
                             TextView upcoming = text("Loading…", 12, MUTED, false);
@@ -943,9 +979,9 @@ public class MainActivity extends Activity {
                     JSONObject current = programmes.optJSONObject(0);
                     JSONObject next = programmes.length() > 1 ? programmes.optJSONObject(1) : null;
                     if (current != null) nowText = decodeEpgText(current.optString("title", "Programme unavailable"))
-                        + "\\n" + epgTime(current, "start", "start_timestamp") + " - " + epgTime(current, "end", "stop_timestamp");
+                        + "\n" + epgTime(current, "start", "start_timestamp") + " - " + epgTime(current, "end", "stop_timestamp");
                     if (next != null) nextText = decodeEpgText(next.optString("title", "Programme unavailable"))
-                        + "\\n" + epgTime(next, "start", "start_timestamp") + " - " + epgTime(next, "end", "stop_timestamp");
+                        + "\n" + epgTime(next, "start", "start_timestamp") + " - " + epgTime(next, "end", "stop_timestamp");
                 }
             } catch (Exception ignored) { }
             final String nowResult = nowText;
