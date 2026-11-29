@@ -879,6 +879,11 @@ public class MainActivity extends Activity {
                             row.setGravity(Gravity.CENTER_VERTICAL);
                             row.setPadding(dp(12), dp(9), dp(10), dp(9));
                             row.setBackground(round(PANEL, 9));
+                            row.setFocusable(true);
+                            row.setClickable(true);
+                            row.setOnFocusChangeListener((view, hasFocus) ->
+                                view.setBackground(round(hasFocus ? RED : PANEL, 9)));
+                            row.setOnClickListener(v -> playDemo(channel[0], channel[2]));
                             LinearLayout.LayoutParams rowParams = params(-1, 76);
                             rowParams.topMargin = dp(5);
                             rows.addView(row, rowParams);
@@ -920,12 +925,7 @@ public class MainActivity extends Activity {
                             TextView channelName = text(channel[0], 12, WHITE, true);
                             channelName.setMaxLines(2);
                             channelText.addView(channelName);
-                            TextView watch = actionCard("WATCH", true);
-                            watch.setTextSize(10);
-                            LinearLayout.LayoutParams watchParams = params(92, 36);
-                            watchParams.topMargin = dp(4);
-                            channelText.addView(watch, watchParams);
-                            watch.setOnClickListener(v -> playDemo(channel[0], channel[2]));
+
                             TextView now = text("Loading…", 12, MUTED, false);
                             TextView upcoming = text("Loading…", 12, MUTED, false);
                             row.addView(now, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1058,7 +1058,10 @@ public class MainActivity extends Activity {
                 String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
                 String action = series ? "get_series" : "get_vod_streams";
                 long savedAt = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
-                boolean loadedFromCache = readMediaCatalogCache(items, series) && System.currentTimeMillis() - savedAt < catalogueRefreshInterval();
+                boolean hasSavedCache = readMediaCatalogCache(items, series);
+                // Use the saved catalogue immediately on every launch. A zero timestamp means
+                // the user explicitly requested a manual refresh in Settings.
+                boolean loadedFromCache = hasSavedCache && savedAt > 0L;
                 if (!loadedFromCache) {
                 JSONArray list = new JSONArray(httpGet(providerServer + "/player_api.php" + credentials + "&action=" + action));
                 for (int i = 0; i < list.length(); i++) {
