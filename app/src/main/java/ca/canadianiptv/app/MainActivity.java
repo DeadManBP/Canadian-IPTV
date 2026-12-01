@@ -612,7 +612,8 @@ public class MainActivity extends Activity {
                         channelContainer.removeAllViews();
                         for (int i = from; i < to; i++) {
                             String[] channel = filtered.get(i);
-                            TextView playButton = addMediaRowReturningPlay(channelContainer, channel[0], channel[1], channel[2], channel[3], channel[5], false);
+                            // Diagnostic: skip channel-logo HTTP requests on category rebuilds to isolate the freeze/crash.
+                            TextView playButton = addMediaRowReturningPlay(channelContainer, channel[0], channel[1], channel[2], "", channel[5], false);
                             if (channel[0].equals(lastPlayedChannelName)) playButton.requestFocus();
                         }
                         status.setText(filtered.size() + " channels • " + categories.size() + " provider categories • 50 channels per page");
