@@ -490,6 +490,33 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return null; }
     }
 
+    private boolean isSortDescending() {
+        return getSharedPreferences("canadian_iptv", MODE_PRIVATE).getBoolean("sort_descending", false);
+    }
+
+    private int compareForSort(String first, String second) {
+        int result = naturalChannelCompare(first, second);
+        return isSortDescending() ? -result : result;
+    }
+
+    private TextView addSortControl(LinearLayout page, Runnable onChanged) {
+        TextView sort = actionCard("", false);
+        sort.setTextSize(12);
+        sort.setGravity(Gravity.CENTER_VERTICAL);
+        sort.setText("↕   SORT: " + (isSortDescending() ? "Z-A" : "A-Z"));
+        LinearLayout.LayoutParams p = params(180, 40);
+        p.topMargin = dp(10);
+        page.addView(sort, p);
+        sort.setOnClickListener(v -> {
+            boolean descending = !isSortDescending();
+            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                .putBoolean("sort_descending", descending).apply();
+            sort.setText("↕   SORT: " + (descending ? "Z-A" : "A-Z"));
+            onChanged.run();
+        });
+        return sort;
+    }
+
     private void showProviderLiveTv() {
         LinearLayout root = createRoot("LIVE TV");
         LinearLayout page = pageContent(root);
@@ -573,6 +600,7 @@ public class MainActivity extends Activity {
 
                 Runnable render = new Runnable() {
                     @Override public void run() {
+                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
                         ArrayList<String[]> filtered = new ArrayList<>();
                         for (String[] channel : channels) {
                             if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
@@ -596,6 +624,7 @@ public class MainActivity extends Activity {
                     }
                 };
 
+                addSortControl(page, render);
                 categoryBar.removeAllViews();
                 for (java.util.Map.Entry<String, String> entry : availableCategories.entrySet()) {
                     String categoryId = entry.getKey();
@@ -846,7 +875,16 @@ public class MainActivity extends Activity {
                     return;
                 }
                 status.setText(channels.size() + " Canadian channels found • Select a channel to play");
-                for (String[] channel : channels) addMediaRow(page, channel[0], channel[1], channel[2], channel.length > 3 ? channel[3] : "");
+                LinearLayout rows = new LinearLayout(this);
+                rows.setOrientation(LinearLayout.VERTICAL);
+                page.addView(rows, params(-1, -2));
+                Runnable render = () -> {
+                    channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                    rows.removeAllViews();
+                    for (String[] channel : channels) addMediaRow(rows, channel[0], channel[1], channel[2], channel.length > 3 ? channel[3] : "");
+                };
+                addSortControl(page, render);
+                render.run();
                 if (channels.isEmpty()) status.setText("The playlist loaded, but no entries were tagged Canada.");
             });
         });
@@ -915,7 +953,7 @@ public class MainActivity extends Activity {
                     if (!categoryId.isEmpty() && !categoryNames.containsKey(categoryId)) categoryNames.put(categoryId, "Other");
                 }
             } catch (Exception e) { problem = safeError(e); }
-            if (problem == null) allChannels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
+            if (problem == null) allChannels.sort((a, b) -> compareForSort(a[0], b[0]));
             final String error = problem;
             runOnUiThread(() -> {
                 if (isFinishing()) return;
@@ -926,6 +964,7 @@ public class MainActivity extends Activity {
                 final int[] currentPage = {0};
                 Runnable render = new Runnable() {
                     @Override public void run() {
+                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
                         ArrayList<String[]> filtered = new ArrayList<>();
                         for (String[] channel : allChannels) {
                             if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
@@ -1026,6 +1065,7 @@ public class MainActivity extends Activity {
                         render.run();
                     });
                 }
+                addSortControl(page, () -> { currentPage[0] = 0; render.run(); });
                 previous.setOnClickListener(v -> { currentPage[0]--; render.run(); });
                 next.setOnClickListener(v -> { currentPage[0]++; render.run(); });
                 render.run();
@@ -1196,6 +1236,7 @@ public class MainActivity extends Activity {
                 pager.addView(next, params(150, 42));
                 Runnable render = new Runnable() {
                     @Override public void run() {
+                        items.sort((a, b) -> compareForSort(a[0], b[0]));
                         rows.removeAllViews();
                         int totalPages = Math.max(1, (items.size() + pageSize - 1) / pageSize);
                         current[0] = Math.max(0, Math.min(current[0], totalPages - 1));
@@ -1219,6 +1260,7 @@ public class MainActivity extends Activity {
                         next.setAlpha(current[0] < totalPages - 1 ? 1f : 0.45f);
                     }
                 };
+                addSortControl(page, () -> { current[0] = 0; render.run(); });
                 previous.setOnClickListener(v -> { current[0]--; render.run(); });
                 next.setOnClickListener(v -> { current[0]++; render.run(); });
                 render.run();
@@ -1318,18 +1360,29 @@ public class MainActivity extends Activity {
         LinearLayout root = createRoot(section);
         LinearLayout page = pageContent(root);
         addPageHeader(page, section, heading, subtitle);
-        TextView badge = text("DEMO CONTENT", 11, RED, true);
-        badge.setLetterSpacing(0.12f);
-        LinearLayout.LayoutParams badgeParams = params(-1, -2);
-        badgeParams.topMargin = dp(16);
-        page.addView(badge, badgeParams);
-        if (items.length == 0) {
-            TextView empty = text("No favourites yet.", 18, MUTED, true);
-            LinearLayout.LayoutParams ep = params(-1, -2);
-            ep.topMargin = dp(18);
-            page.addView(empty, ep);
+        if (!"FAVOURITES".equals(section)) {
+            TextView badge = text("DEMO CONTENT", 11, RED, true);
+            badge.setLetterSpacing(0.12f);
+            LinearLayout.LayoutParams badgeParams = params(-1, -2);
+            badgeParams.topMargin = dp(16);
+            page.addView(badge, badgeParams);
         }
-        for (String[] item : items) addMediaRow(page, item[0], item[1], item[2]);
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        page.addView(rows, params(-1, -2));
+        Runnable render = () -> {
+            java.util.Arrays.sort(items, (a, b) -> compareForSort(a[0], b[0]));
+            rows.removeAllViews();
+            if (items.length == 0) {
+                TextView empty = text("No favourites yet.", 18, MUTED, true);
+                LinearLayout.LayoutParams ep = params(-1, -2);
+                ep.topMargin = dp(18);
+                rows.addView(empty, ep);
+            }
+            for (String[] item : items) addMediaRow(rows, item[0], item[1], item[2]);
+        };
+        addSortControl(page, render);
+        render.run();
         setContentView(root);
         focusFirst(root);
     }
