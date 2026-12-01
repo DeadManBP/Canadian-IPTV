@@ -612,7 +612,7 @@ public class MainActivity extends Activity {
                         channelContainer.removeAllViews();
                         for (int i = from; i < to; i++) {
                             String[] channel = filtered.get(i);
-                            TextView playButton = addMediaRowReturningPlay(channelContainer, channel[0], channel[1], channel[2], channel[3], channel[5]);
+                            TextView playButton = addMediaRowReturningPlay(channelContainer, channel[0], channel[1], channel[2], channel[3], channel[5], false);
                             if (channel[0].equals(lastPlayedChannelName)) playButton.requestFocus();
                         }
                         status.setText(filtered.size() + " channels • " + categories.size() + " provider categories • 50 channels per page");
@@ -1400,6 +1400,10 @@ public class MainActivity extends Activity {
     }
 
     private TextView addMediaRowReturningPlay(LinearLayout page, String name, String detail, String url, String logoUrl, String epgStreamId) {
+        return addMediaRowReturningPlay(page, name, detail, url, logoUrl, epgStreamId, true);
+    }
+
+    private TextView addMediaRowReturningPlay(LinearLayout page, String name, String detail, String url, String logoUrl, String epgStreamId, boolean loadEpgPreview) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1453,11 +1457,11 @@ public class MainActivity extends Activity {
         subp.topMargin = dp(4);
         info.addView(sub, subp);
         if (epgStreamId != null && !epgStreamId.isEmpty()) {
-            TextView nowNext = text("NOW / NEXT: Loading guide…", 11, MUTED, false);
+            TextView nowNext = text(loadEpgPreview ? "NOW / NEXT: Loading guide…" : "NOW / NEXT: Open DETAILS for programme information", 11, MUTED, false);
             LinearLayout.LayoutParams ep = params(-1, -2);
             ep.topMargin = dp(3);
             info.addView(nowNext, ep);
-            loadNowNext(nowNext, epgStreamId);
+            if (loadEpgPreview) loadNowNext(nowNext, epgStreamId);
         }
 
         TextView fav = actionCard(favourites.contains(name) ? "★" : "☆", false);
