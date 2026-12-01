@@ -600,7 +600,7 @@ public class MainActivity extends Activity {
 
                 Runnable render = new Runnable() {
                     @Override public void run() {
-                        allChannels.sort((a, b) -> compareForSort(a[0], b[0]));
+                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
                         ArrayList<String[]> filtered = new ArrayList<>();
                         for (String[] channel : channels) {
                             if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
@@ -964,7 +964,7 @@ public class MainActivity extends Activity {
                 final int[] currentPage = {0};
                 Runnable render = new Runnable() {
                     @Override public void run() {
-                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                        allChannels.sort((a, b) -> compareForSort(a[0], b[0]));
                         ArrayList<String[]> filtered = new ArrayList<>();
                         for (String[] channel : allChannels) {
                             if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
