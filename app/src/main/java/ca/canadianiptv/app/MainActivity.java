@@ -598,9 +598,17 @@ public class MainActivity extends Activity {
                 availableCategories.putAll(categories);
                 if (categories.isEmpty()) availableCategories.put("uncategorised", "OTHER / UNCATEGORISED");
 
+                // Sorting is expensive for large provider lists. Only re-sort when the
+                // user changes A-Z / Z-A, not every time a category or page is selected.
+                final boolean[] sortedDescending = {isSortDescending()};
+                if (sortedDescending[0]) channels.sort((a, b) -> compareForSort(a[0], b[0]));
                 Runnable render = new Runnable() {
                     @Override public void run() {
-                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                        boolean descendingNow = isSortDescending();
+                        if (sortedDescending[0] != descendingNow) {
+                            channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                            sortedDescending[0] = descendingNow;
+                        }
                         ArrayList<String[]> filtered = new ArrayList<>();
                         for (String[] channel : channels) {
                             if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
@@ -627,6 +635,8 @@ public class MainActivity extends Activity {
 
                 addSortControl(page, render);
                 categoryBar.removeAllViews();
+                final ArrayList<String> categoryIds = new ArrayList<>(availableCategories.keySet());
+                final ArrayList<TextView> categoryChips = new ArrayList<>();
                 for (java.util.Map.Entry<String, String> entry : availableCategories.entrySet()) {
                     String categoryId = entry.getKey();
                     TextView chip = actionCard(entry.getValue(), categoryId.equals(selectedCategory[0]));
@@ -634,17 +644,15 @@ public class MainActivity extends Activity {
                     LinearLayout.LayoutParams chipParams = params(-2, 40);
                     chipParams.rightMargin = dp(8);
                     categoryBar.addView(chip, chipParams);
+                    categoryChips.add(chip);
                     chip.setOnClickListener(v -> {
                         selectedCategory[0] = categoryId;
                         providerSelectedCategory = categoryId;
                         currentPage[0] = 0;
                         providerCurrentPage = 0;
-                        for (int j = 0; j < categoryBar.getChildCount(); j++) {
-                            View child = categoryBar.getChildAt(j);
-                            if (child instanceof TextView) {
-                                boolean selected = categoryId.equals(availableCategories.keySet().toArray(new String[0])[j]);
-                                child.setBackground(round(selected ? RED : PANEL_LIGHT, 10));
-                            }
+                        for (int j = 0; j < categoryChips.size(); j++) {
+                            categoryChips.get(j).setBackground(round(
+                                categoryId.equals(categoryIds.get(j)) ? RED : PANEL_LIGHT, 10));
                         }
                         render.run();
                     });
