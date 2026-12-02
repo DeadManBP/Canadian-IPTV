@@ -1688,6 +1688,18 @@ public class MainActivity extends Activity {
 
         player.addListener(new Player.Listener() {
             @Override public void onPlayerError(PlaybackException error) {
+                // A renderer error can leave the audio renderer running. Tear down
+                // this failed player before showing the dialog so audio cannot
+                // continue behind the error screen.
+                if (activePlayer != player) return;
+                player.pause();
+                player.stop();
+                player.clearMediaItems();
+                if (activePlayerView != null) activePlayerView.setPlayer(null);
+                activePlayerView = null;
+                activePlayer = null;
+                player.release();
+
                 String detail = error.getMessage();
                 if (detail == null || detail.trim().isEmpty()) detail = "No additional decoder or network details were provided.";
                 String message = "Channel: " + title
