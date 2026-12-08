@@ -33,7 +33,6 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.ui.PlayerView;
 import java.net.HttpURLConnection;
@@ -1701,36 +1700,36 @@ public class MainActivity extends Activity {
         playerOpen = true;
         setContentView(frame);
 
-        // Watch actual video-frame delivery, not just ExoPlayer's playing/buffering state.
-        // Some IPTV streams keep audio alive after video output has stopped.
-        final long[] lastVideoFrameAt = {SystemClock.elapsedRealtime()};
-        final boolean[] hasVideoTrack = {false};
+        // Monitor ExoPlayer's playback clock instead of AnalyticsListener frame callbacks.
+        // The frame-processing callback is not a dependable heartbeat on every TV decoder.
+        final long[] lastPlaybackPosition = {player.getCurrentPosition()};
+        final long[] lastPlaybackProgressAt = {SystemClock.elapsedRealtime()};
         final boolean[] recoveryAttempted = {false};
-        player.addAnalyticsListener(new AnalyticsListener() {
-            @Override public void onVideoInputFormatChanged(EventTime eventTime, androidx.media3.common.Format format,
-                    androidx.media3.exoplayer.DecoderReuseEvaluation decoderReuseEvaluation) {
-                hasVideoTrack[0] = true;
-                lastVideoFrameAt[0] = SystemClock.elapsedRealtime();
-            }
-
-            @Override public void onVideoFrameProcessingOffset(EventTime eventTime, long totalProcessingOffsetUs, int frameCount) {
-                if (frameCount > 0) lastVideoFrameAt[0] = SystemClock.elapsedRealtime();
-            }
-        });
 
         playbackWatchdogHandler = new Handler(Looper.getMainLooper());
         playbackWatchdogRunnable = new Runnable() {
             @Override public void run() {
                 if (activePlayer != player || !playerOpen) return;
                 long now = SystemClock.elapsedRealtime();
-                boolean stalled = hasVideoTrack[0]
-                    && player.getPlaybackState() == Player.STATE_READY
+                long currentPosition = player.getCurrentPosition();
+                if (player.getPlaybackState() == Player.STATE_READY && player.isPlaying()) {
+                    if (currentPosition > lastPlaybackPosition[0]) {
+                        lastPlaybackPosition[0] = currentPosition;
+                        lastPlaybackProgressAt[0] = now;
+                    }
+                } else {
+                    lastPlaybackPosition[0] = currentPosition;
+                    lastPlaybackProgressAt[0] = now;
+                }
+
+                boolean stalled = player.getPlaybackState() == Player.STATE_READY
                     && player.isPlaying()
-                    && now - lastVideoFrameAt[0] >= 20000L;
+                    && now - lastPlaybackProgressAt[0] >= 20000L;
                 if (stalled) {
                     if (!recoveryAttempted[0]) {
                         recoveryAttempted[0] = true;
-                        lastVideoFrameAt[0] = now;
+                        lastPlaybackPosition[0] = player.getCurrentPosition();
+                        lastPlaybackProgressAt[0] = now;
                         player.seekToDefaultPosition();
                         player.prepare();
                         player.play();
@@ -1744,8 +1743,8 @@ public class MainActivity extends Activity {
                         activePlayer = null;
                         player.release();
                         new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Video playback stalled")
-                            .setMessage("Channel: " + title + "\\n\\nThe video stopped producing frames. Canadian IPTV tried one recovery attempt, but the picture did not return.")
+                            .setTitle("Playback stalled")
+                            .setMessage("Channel: " + title + "\\n\\nPlayback stopped advancing. Canadian IPTV tried one recovery attempt, but playback did not resume.")
                             .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url))
                             .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> {
                                 playerOpen = false;
