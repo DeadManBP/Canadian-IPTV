@@ -4,6 +4,9 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -30,6 +33,7 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.ui.PlayerView;
 import java.net.HttpURLConnection;
@@ -72,6 +76,8 @@ public class MainActivity extends Activity {
     private ExoPlayer activePlayer;
     private PlayerView activePlayerView;
     private boolean playerOpen = false;
+    private Handler playbackWatchdogHandler;
+    private Runnable playbackWatchdogRunnable;
     private LinearLayout activeRoot;
     private LinearLayout navigationRail;
     private boolean navigationRailHidden = false;
@@ -1645,7 +1651,16 @@ public class MainActivity extends Activity {
         return (words[0].substring(0, 1) + words[1].substring(0, 1)).toUpperCase(java.util.Locale.ROOT);
     }
 
+    private void stopPlaybackWatchdog() {
+        if (playbackWatchdogHandler != null && playbackWatchdogRunnable != null) {
+            playbackWatchdogHandler.removeCallbacks(playbackWatchdogRunnable);
+        }
+        playbackWatchdogRunnable = null;
+        playbackWatchdogHandler = null;
+    }
+
     private void playDemo(String title, String url) {
+        stopPlaybackWatchdog();
         lastPlayedChannelName = title;
         // Keep hardware acceleration as the normal path, but allow Media3 to try
         // alternate available decoders when the device's preferred codec fails.
@@ -1686,8 +1701,70 @@ public class MainActivity extends Activity {
         playerOpen = true;
         setContentView(frame);
 
+        // Watch actual video-frame delivery, not just ExoPlayer's playing/buffering state.
+        // Some IPTV streams keep audio alive after video output has stopped.
+        final long[] lastVideoFrameAt = {SystemClock.elapsedRealtime()};
+        final boolean[] hasVideoTrack = {false};
+        final boolean[] recoveryAttempted = {false};
+        player.addAnalyticsListener(new AnalyticsListener() {
+            @Override public void onVideoInputFormatChanged(EventTime eventTime, androidx.media3.common.Format format,
+                    androidx.media3.exoplayer.DecoderReuseEvaluation decoderReuseEvaluation) {
+                hasVideoTrack[0] = true;
+                lastVideoFrameAt[0] = SystemClock.elapsedRealtime();
+            }
+
+            @Override public void onVideoFrameProcessingOffset(EventTime eventTime, long totalProcessingOffsetUs, int frameCount) {
+                if (frameCount > 0) lastVideoFrameAt[0] = SystemClock.elapsedRealtime();
+            }
+        });
+
+        playbackWatchdogHandler = new Handler(Looper.getMainLooper());
+        playbackWatchdogRunnable = new Runnable() {
+            @Override public void run() {
+                if (activePlayer != player || !playerOpen) return;
+                long now = SystemClock.elapsedRealtime();
+                boolean stalled = hasVideoTrack[0]
+                    && player.getPlaybackState() == Player.STATE_READY
+                    && player.isPlaying()
+                    && now - lastVideoFrameAt[0] >= 20000L;
+                if (stalled) {
+                    if (!recoveryAttempted[0]) {
+                        recoveryAttempted[0] = true;
+                        lastVideoFrameAt[0] = now;
+                        player.seekToDefaultPosition();
+                        player.prepare();
+                        player.play();
+                    } else {
+                        stopPlaybackWatchdog();
+                        player.pause();
+                        player.stop();
+                        player.clearMediaItems();
+                        if (activePlayerView != null) activePlayerView.setPlayer(null);
+                        activePlayerView = null;
+                        activePlayer = null;
+                        player.release();
+                        new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Video playback stalled")
+                            .setMessage("Channel: " + title + "\\n\\nThe video stopped producing frames. Canadian IPTV tried one recovery attempt, but the picture did not return.")
+                            .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url))
+                            .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> {
+                                playerOpen = false;
+                                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                                if (!providerServer.isEmpty() && !providerUser.isEmpty()) showProviderLiveTv();
+                                else showHome();
+                            })
+                            .show();
+                        return;
+                    }
+                }
+                if (playbackWatchdogHandler != null) playbackWatchdogHandler.postDelayed(this, 5000L);
+            }
+        };
+        playbackWatchdogHandler.postDelayed(playbackWatchdogRunnable, 5000L);
+
         player.addListener(new Player.Listener() {
             @Override public void onPlayerError(PlaybackException error) {
+                stopPlaybackWatchdog();
                 // A renderer error can leave the audio renderer running. Tear down
                 // this failed player before showing the dialog so audio cannot
                 // continue behind the error screen.
@@ -1733,6 +1810,7 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (playerOpen) {
+            stopPlaybackWatchdog();
             playerOpen = false;
             if (activePlayerView != null) activePlayerView.setPlayer(null);
             if (activePlayer != null) {
@@ -1757,6 +1835,7 @@ public class MainActivity extends Activity {
             .setMessage("Close the app and stop playback?")
             .setNegativeButton("CANCEL", null)
             .setPositiveButton("EXIT", (dialog, which) -> {
+                stopPlaybackWatchdog();
                 playerOpen = false;
                 if (activePlayerView != null) activePlayerView.setPlayer(null);
                 if (activePlayer != null) { activePlayer.release(); activePlayer = null; }
