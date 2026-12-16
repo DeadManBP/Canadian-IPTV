@@ -51,8 +51,39 @@ import javax.crypto.spec.GCMParameterSpec;
 import java.security.KeyStore;
 import java.nio.charset.StandardCharsets;
 import android.util.Base64;
+import android.util.Log;
 
 public class MainActivity extends Activity {
+    private static final String PLAYBACK_TAG = "CanadianIPTVPlayback";
+
+    private void playbackLog(String message) {
+        Log.i(PLAYBACK_TAG, message);
+    }
+
+    @Override protected void onPause() {
+        playbackLog("ACTIVITY onPause playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+    }
+
+    @Override protected void onStop() {
+        playbackLog("ACTIVITY onStop playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        playbackLog("ACTIVITY onDestroy finishing=" + isFinishing() + " changingConfig=" + isChangingConfigurations());
+        super.onDestroy();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        playbackLog("WINDOW focus=" + hasFocus + " playerOpen=" + playerOpen);
+    }
     private final int BG = Color.rgb(13, 16, 22);
     private final int PANEL = Color.rgb(25, 30, 39);
     private final int PANEL_LIGHT = Color.rgb(35, 42, 53);
@@ -523,6 +554,7 @@ public class MainActivity extends Activity {
     }
 
     private void showProviderLiveTv() {
+        playbackLog("NAV showProviderLiveTv called playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
         LinearLayout root = createRoot("LIVE TV");
         LinearLayout page = pageContent(root);
         addPageHeader(page, "YOUR PROVIDER", "Live TV", "Browse every channel from your provider by category. Channels are shown 50 at a time to keep the TV responsive.");
@@ -1659,6 +1691,7 @@ public class MainActivity extends Activity {
     }
 
     private void playDemo(String title, String url) {
+        playbackLog("PLAY start channel=" + title + " oldPlayerPresent=" + (activePlayer != null));
         stopPlaybackWatchdog();
         lastPlayedChannelName = title;
         // Keep hardware acceleration as the normal path, but allow Media3 to try
@@ -1698,6 +1731,15 @@ public class MainActivity extends Activity {
             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
 
         playerOpen = true;
+        playbackLog("PLAY setContentView playerOpen=true playerViewCreated=true");
+        playerView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                playbackLog("VIEW PlayerView attached");
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                playbackLog("VIEW PlayerView detached playerOpen=" + playerOpen + " activePlayerMatches=" + (activePlayer == player));
+            }
+        });
         setContentView(frame);
 
         // Monitor ExoPlayer's playback clock instead of AnalyticsListener frame callbacks.
@@ -1726,14 +1768,17 @@ public class MainActivity extends Activity {
                     && player.isPlaying()
                     && now - lastPlaybackProgressAt[0] >= 20000L;
                 if (stalled) {
+                    playbackLog("WATCHDOG stalled position=" + currentPosition + " recoveryAttempted=" + recoveryAttempted[0]);
                     if (!recoveryAttempted[0]) {
                         recoveryAttempted[0] = true;
                         lastPlaybackPosition[0] = player.getCurrentPosition();
                         lastPlaybackProgressAt[0] = now;
+                        playbackLog("WATCHDOG recovery attempt starting");
                         player.seekToDefaultPosition();
                         player.prepare();
                         player.play();
                     } else {
+                        playbackLog("WATCHDOG recovery failed; releasing player");
                         stopPlaybackWatchdog();
                         player.pause();
                         player.stop();
@@ -1762,7 +1807,29 @@ public class MainActivity extends Activity {
         playbackWatchdogHandler.postDelayed(playbackWatchdogRunnable, 5000L);
 
         player.addListener(new Player.Listener() {
+            @Override public void onPlaybackStateChanged(int state) {
+                String stateName = state == Player.STATE_IDLE ? "IDLE" : state == Player.STATE_BUFFERING ? "BUFFERING" : state == Player.STATE_READY ? "READY" : state == Player.STATE_ENDED ? "ENDED" : "UNKNOWN";
+                playbackLog("PLAYER state=" + stateName + " position=" + player.getCurrentPosition() + " isPlaying=" + player.isPlaying());
+            }
+
+            @Override public void onIsPlayingChanged(boolean isPlaying) {
+                playbackLog("PLAYER isPlaying=" + isPlaying + " state=" + player.getPlaybackState() + " position=" + player.getCurrentPosition());
+            }
+
+            @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) {
+                playbackLog("PLAYER tracksChanged groups=" + tracks.getGroups().size() + " hasVideo=" + tracks.isTypeSupported(androidx.media3.common.C.TrackType.VIDEO, true) + " hasAudio=" + tracks.isTypeSupported(androidx.media3.common.C.TrackType.AUDIO, true));
+            }
+
+            @Override public void onVideoSizeChanged(androidx.media3.common.VideoSize videoSize) {
+                playbackLog("VIDEO size=" + videoSize.width + "x" + videoSize.height + " pixelRatio=" + videoSize.pixelWidthHeightRatio);
+            }
+
+            @Override public void onRenderedFirstFrame() {
+                playbackLog("VIDEO firstFrameRendered position=" + player.getCurrentPosition());
+            }
+
             @Override public void onPlayerError(PlaybackException error) {
+                playbackLog("PLAYER error code=" + error.getErrorCodeName() + " message=" + error.getMessage());
                 stopPlaybackWatchdog();
                 // A renderer error can leave the audio renderer running. Tear down
                 // this failed player before showing the dialog so audio cannot
@@ -1808,6 +1875,7 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        playbackLog("NAV onBackPressed playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
         if (playerOpen) {
             stopPlaybackWatchdog();
             playerOpen = false;
