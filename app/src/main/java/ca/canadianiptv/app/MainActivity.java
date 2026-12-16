@@ -1817,7 +1817,7 @@ public class MainActivity extends Activity {
             }
 
             @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) {
-                playbackLog("PLAYER tracksChanged groups=" + tracks.getGroups().size() + " hasVideo=" + tracks.isTypeSupported(androidx.media3.common.C.TrackType.VIDEO, true) + " hasAudio=" + tracks.isTypeSupported(androidx.media3.common.C.TrackType.AUDIO, true));
+                playbackLog("PLAYER tracksChanged groups=" + tracks.getGroups().size());
             }
 
             @Override public void onVideoSizeChanged(androidx.media3.common.VideoSize videoSize) {
