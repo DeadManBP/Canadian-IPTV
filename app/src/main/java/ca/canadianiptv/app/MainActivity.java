@@ -12,7 +12,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
+import android.widget.BaseAdapter;
 import android.widget.ImageView;
+import android.widget.ListView;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,6 +28,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.EditText;
 import android.text.InputType;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import android.util.JsonWriter;
+import android.util.LruCache;
+import java.io.ByteArrayOutputStream;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,6 +42,7 @@ import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -159,9 +168,19 @@ public class MainActivity extends Activity {
     private String providerSelectedCategory = "";
     private int providerCurrentPage = 0;
     private String lastPlayedChannelName = "";
+    private LruCache<String, Bitmap> logoCache;
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    private static final Pattern LEADING_NON_ALNUM = Pattern.compile("^[^\\p{L}\\p{N}]+");
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        int maxKb = (int) (Runtime.getRuntime().maxMemory() / 1024L);
+        int cacheKb = Math.min(16 * 1024, Math.max(4 * 1024, maxKb / 8));
+        logoCache = new LruCache<String, Bitmap>(cacheKb) {
+            @Override protected int sizeOf(String key, Bitmap value) {
+                return Math.max(1, value.getByteCount() / 1024);
+            }
+        };
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         android.content.SharedPreferences saved = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
@@ -483,35 +502,121 @@ public class MainActivity extends Activity {
         });
     }
 
+    private HttpURLConnection openHttpGet(String address) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(25000);
+        c.setRequestProperty("User-Agent", "CanadianIPTV/0.4 AndroidTV");
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 400) {
+            c.disconnect();
+            throw new java.io.IOException("Provider returned HTTP " + code);
+        }
+        return c;
+    }
+
+    private String readJsonScalar(JsonReader reader) throws java.io.IOException {
+        JsonToken token = reader.peek();
+        if (token == JsonToken.NULL) {
+            reader.nextNull();
+            return "";
+        }
+        if (token == JsonToken.STRING || token == JsonToken.NUMBER) {
+            return reader.nextString();
+        }
+        if (token == JsonToken.BOOLEAN) {
+            return String.valueOf(reader.nextBoolean());
+        }
+        reader.skipValue();
+        return "";
+    }
+
     private ProviderChannelData downloadProviderChannelData() throws Exception {
         LinkedHashMap<String, String> categories = new LinkedHashMap<>();
         String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
         try {
-            JSONArray categoryList = new JSONArray(httpGet(providerServer + "/player_api.php" + credentials + "&action=get_live_categories"));
-            for (int i = 0; i < categoryList.length(); i++) {
-                JSONObject category = categoryList.optJSONObject(i);
-                if (category == null) continue;
-                String id = category.optString("category_id", "");
-                if (!id.isEmpty()) categories.put(id, category.optString("category_name", "Other"));
+            HttpURLConnection catConn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=get_live_categories");
+            try (JsonReader reader = new JsonReader(new InputStreamReader(catConn.getInputStream(), StandardCharsets.UTF_8))) {
+                reader.setLenient(true);
+                if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                            reader.skipValue();
+                            continue;
+                        }
+                        String id = "";
+                        String name = "Other";
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String key = reader.nextName();
+                            if ("category_id".equals(key)) id = readJsonScalar(reader);
+                            else if ("category_name".equals(key)) {
+                                String val = readJsonScalar(reader);
+                                if (!val.isEmpty()) name = val;
+                            } else {
+                                reader.skipValue();
+                            }
+                        }
+                        reader.endObject();
+                        if (!id.isEmpty()) categories.put(id, name);
+                    }
+                    reader.endArray();
+                }
+            } finally {
+                catConn.disconnect();
             }
         } catch (Exception ignored) {
             // Some providers omit category metadata; channels can still be shown.
         }
 
-        JSONArray list = new JSONArray(httpGet(providerServer + "/player_api.php" + credentials + "&action=get_live_streams"));
         ArrayList<String[]> channels = new ArrayList<>();
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject item = list.optJSONObject(i);
-            if (item == null) continue;
-            String id = item.optString("stream_id", "");
-            if (id.isEmpty()) continue;
-            String name = item.optString("name", "Unnamed channel");
-            String ext = item.optString("container_extension", "ts");
-            if (ext == null || ext.isEmpty() || "null".equalsIgnoreCase(ext)) ext = "ts";
-            String categoryId = item.optString("category_id", "");
-            if (!categoryId.isEmpty() && !categories.containsKey(categoryId)) categories.put(categoryId, "Other");
-            String url = providerServer + "/live/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
-            channels.add(new String[]{name, categoryId, url, item.optString("stream_icon", ""), id, ext});
+        String encodedUser = pathPart(providerUser);
+        String encodedPass = pathPart(providerPass);
+        String streamPrefix = providerServer + "/live/" + encodedUser + "/" + encodedPass + "/";
+        HttpURLConnection streamConn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=get_live_streams");
+        try (JsonReader reader = new JsonReader(new InputStreamReader(streamConn.getInputStream(), StandardCharsets.UTF_8))) {
+            reader.setLenient(true);
+            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                        reader.skipValue();
+                        continue;
+                    }
+                    String id = "";
+                    String name = "Unnamed channel";
+                    String ext = "ts";
+                    String categoryId = "";
+                    String icon = "";
+                    reader.beginObject();
+                    while (reader.hasNext()) {
+                        String key = reader.nextName();
+                        if ("stream_id".equals(key)) id = readJsonScalar(reader);
+                        else if ("name".equals(key)) {
+                            String val = readJsonScalar(reader);
+                            if (!val.isEmpty()) name = val;
+                        } else if ("container_extension".equals(key)) {
+                            String val = readJsonScalar(reader);
+                            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
+                        } else if ("category_id".equals(key)) {
+                            categoryId = readJsonScalar(reader);
+                        } else if ("stream_icon".equals(key)) {
+                            icon = readJsonScalar(reader);
+                        } else {
+                            reader.skipValue();
+                        }
+                    }
+                    reader.endObject();
+                    if (id.isEmpty()) continue;
+                    if (!categoryId.isEmpty() && !categories.containsKey(categoryId)) categories.put(categoryId, "Other");
+                    String url = streamPrefix + id + "." + ext;
+                    channels.add(new String[]{name, categoryId, url, icon, id, ext});
+                }
+                reader.endArray();
+            }
+        } finally {
+            streamConn.disconnect();
         }
         channels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
         ProviderChannelData data = new ProviderChannelData(channels, categories);
@@ -535,16 +640,30 @@ public class MainActivity extends Activity {
         java.io.File target = providerCacheFile();
         java.io.File temp = new java.io.File(target.getParentFile(), target.getName() + ".tmp");
         try {
-            JSONObject root = new JSONObject(); JSONArray categories = new JSONArray(); JSONArray channels = new JSONArray();
-            for (java.util.Map.Entry<String, String> entry : data.categories.entrySet()) {
-                JSONObject item = new JSONObject(); item.put("id", entry.getKey()); item.put("name", entry.getValue()); categories.put(item);
+            try (JsonWriter writer = new JsonWriter(new java.io.BufferedWriter(new java.io.FileWriter(temp)))) {
+                writer.beginObject();
+                writer.name("categories").beginArray();
+                for (java.util.Map.Entry<String, String> entry : data.categories.entrySet()) {
+                    writer.beginObject();
+                    writer.name("id").value(entry.getKey());
+                    writer.name("name").value(entry.getValue());
+                    writer.endObject();
+                }
+                writer.endArray();
+                writer.name("channels").beginArray();
+                for (String[] channel : data.channels) {
+                    writer.beginObject();
+                    writer.name("name").value(channel[0]);
+                    writer.name("category").value(channel[1]);
+                    writer.name("logo").value(channel[3]);
+                    writer.name("id").value(channel[4]);
+                    writer.name("extension").value(channel.length > 5 ? channel[5] : "ts");
+                    writer.endObject();
+                }
+                writer.endArray();
+                writer.endObject();
+                writer.flush();
             }
-            for (String[] channel : data.channels) {
-                JSONObject item = new JSONObject(); item.put("name", channel[0]); item.put("category", channel[1]);
-                item.put("logo", channel[3]); item.put("id", channel[4]); item.put("extension", channel.length > 5 ? channel[5] : "ts"); channels.put(item);
-            }
-            root.put("categories", categories); root.put("channels", channels);
-            try (java.io.FileWriter writer = new java.io.FileWriter(temp)) { writer.write(root.toString()); writer.flush(); }
             if (target.exists() && !target.delete()) return false;
             return temp.renameTo(target);
         } catch (Exception ignored) {
@@ -555,18 +674,64 @@ public class MainActivity extends Activity {
 
     private ProviderChannelData readProviderChannelCache() {
         java.io.File file = providerCacheFile(); if (!file.exists()) return null;
-        try {
-            StringBuilder json = new StringBuilder();
-            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(file))) { String line; while ((line = reader.readLine()) != null) json.append(line); }
-            JSONObject root = new JSONObject(json.toString()); LinkedHashMap<String, String> categories = new LinkedHashMap<>();
-            JSONArray categoryList = root.optJSONArray("categories");
-            if (categoryList != null) for (int i = 0; i < categoryList.length(); i++) { JSONObject item = categoryList.optJSONObject(i); if (item != null) categories.put(item.optString("id"), item.optString("name")); }
-            ArrayList<String[]> channels = new ArrayList<>(); JSONArray list = root.optJSONArray("channels");
-            if (list != null) for (int i = 0; i < list.length(); i++) {
-                JSONObject item = list.optJSONObject(i); if (item == null) continue; String id = item.optString("id", ""); if (id.isEmpty()) continue;
-                String ext = item.optString("extension", "ts"); String url = providerServer + "/live/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
-                channels.add(new String[]{item.optString("name", "Unnamed channel"), item.optString("category", ""), url, item.optString("logo", ""), id, ext});
+        try (JsonReader reader = new JsonReader(new java.io.BufferedReader(new java.io.FileReader(file)))) {
+            reader.setLenient(true);
+            LinkedHashMap<String, String> categories = new LinkedHashMap<>();
+            ArrayList<String[]> channels = new ArrayList<>();
+            String streamPrefix = providerServer + "/live/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String rootKey = reader.nextName();
+                if ("categories".equals(rootKey) && reader.peek() == JsonToken.BEGIN_ARRAY) {
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                        String id = "";
+                        String name = "";
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String key = reader.nextName();
+                            if ("id".equals(key)) id = readJsonScalar(reader);
+                            else if ("name".equals(key)) name = readJsonScalar(reader);
+                            else reader.skipValue();
+                        }
+                        reader.endObject();
+                        if (!id.isEmpty()) categories.put(id, name);
+                    }
+                    reader.endArray();
+                } else if ("channels".equals(rootKey) && reader.peek() == JsonToken.BEGIN_ARRAY) {
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                        String id = "";
+                        String name = "Unnamed channel";
+                        String category = "";
+                        String logo = "";
+                        String ext = "ts";
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String key = reader.nextName();
+                            if ("id".equals(key)) id = readJsonScalar(reader);
+                            else if ("name".equals(key)) {
+                                String val = readJsonScalar(reader);
+                                if (!val.isEmpty()) name = val;
+                            } else if ("category".equals(key)) category = readJsonScalar(reader);
+                            else if ("logo".equals(key)) logo = readJsonScalar(reader);
+                            else if ("extension".equals(key)) {
+                                String val = readJsonScalar(reader);
+                                if (!val.isEmpty()) ext = val;
+                            } else reader.skipValue();
+                        }
+                        reader.endObject();
+                        if (id.isEmpty()) continue;
+                        channels.add(new String[]{name, category, streamPrefix + id + "." + ext, logo, id, ext});
+                    }
+                    reader.endArray();
+                } else {
+                    reader.skipValue();
+                }
             }
+            reader.endObject();
             return channels.isEmpty() ? null : new ProviderChannelData(channels, categories);
         } catch (Exception e) { return null; }
     }
@@ -601,46 +766,33 @@ public class MainActivity extends Activity {
     private void showProviderLiveTv() {
         playbackLog("NAV showProviderLiveTv called playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
         LinearLayout root = createRoot("LIVE TV");
-        LinearLayout page = pageContent(root);
-        addPageHeader(page, "YOUR PROVIDER", "Live TV", "Browse every channel from your provider by category. Channels are shown 50 at a time to keep the TV responsive.");
+        LinearLayout page = pageContainer(root);
+        addPageHeader(page, "YOUR PROVIDER", "Live TV", "Browse every channel from your provider by category.");
 
         TextView status = text("Loading your provider categories and channel list…", 14, MUTED, false);
         LinearLayout.LayoutParams sp = params(-1, -2);
-        sp.topMargin = dp(14);
+        sp.topMargin = dp(10);
         page.addView(status, sp);
+
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ctrlParams = params(-1, 48);
+        ctrlParams.topMargin = dp(10);
+        page.addView(controlsRow, ctrlParams);
 
         android.widget.HorizontalScrollView categoryScroll = new android.widget.HorizontalScrollView(this);
         categoryScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout categoryBar = new LinearLayout(this);
         categoryBar.setOrientation(LinearLayout.HORIZONTAL);
         categoryScroll.addView(categoryBar);
-        LinearLayout.LayoutParams catScrollParams = params(-1, 48);
-        catScrollParams.topMargin = dp(12);
-        page.addView(categoryScroll, catScrollParams);
+        LinearLayout.LayoutParams catScrollParams = new LinearLayout.LayoutParams(0, 48, 1f);
+        controlsRow.addView(categoryScroll, catScrollParams);
 
-        LinearLayout channelContainer = new LinearLayout(this);
-        channelContainer.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams channelParams = params(-1, -2);
-        channelParams.topMargin = dp(4);
-        page.addView(channelContainer, channelParams);
-
-        LinearLayout pager = new LinearLayout(this);
-        pager.setOrientation(LinearLayout.HORIZONTAL);
-        pager.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams pagerParams = params(-1, 48);
-        pagerParams.topMargin = dp(14);
-        page.addView(pager, pagerParams);
-        TextView previous = actionCard("◀  PREVIOUS", false);
-        TextView pageLabel = text("Page 1", 13, MUTED, true);
-        pageLabel.setGravity(Gravity.CENTER);
-        TextView next = actionCard("NEXT  ▶", true);
-        pager.addView(previous, params(150, 42));
-        pager.addView(pageLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        pager.addView(next, params(150, 42));
-        previous.setEnabled(false);
-        previous.setAlpha(0.45f);
-        next.setEnabled(false);
-        next.setAlpha(0.45f);
+        ListView listView = createChannelListView();
+        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+        listParams.topMargin = dp(8);
+        page.addView(listView, listParams);
 
         setContentView(root);
         focusFirst(root);
@@ -655,14 +807,16 @@ public class MainActivity extends Activity {
                 for (String[] item : data.channels) {
                     String categoryId = item[1];
                     String categoryName = categories.containsKey(categoryId) ? categories.get(categoryId) : "Other / Uncategorised";
+                    // [0]=name, [1]=categoryName, [2]=url, [3]=logoUrl, [4]=categoryId, [5]=streamId
                     channels.add(new String[]{item[0], categoryName, item[2], item[3], categoryId, item[4]});
                 }
             } catch (Exception e) { problem = safeError(e); }
 
-            if (problem == null) channels.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
+            if (problem == null) channels.sort((a, b) -> compareForSort(a[0], b[0]));
             final String error = problem;
+            final boolean initialDescending = isSortDescending();
             runOnUiThread(() -> {
-                if (page.getParent() == null) return;
+                if (isFinishing() || page.getParent() == null) return;
                 if (error != null) {
                     status.setText("Could not load channels: " + error);
                     return;
@@ -673,49 +827,55 @@ public class MainActivity extends Activity {
                 }
 
                 final String[] selectedCategory = new String[]{providerSelectedCategory};
-                final int[] currentPage = new int[]{providerCurrentPage};
-                final int pageSize = 50;
                 java.util.LinkedHashMap<String, String> availableCategories = new java.util.LinkedHashMap<>();
                 availableCategories.put("", "ALL CHANNELS");
                 availableCategories.putAll(categories);
                 if (categories.isEmpty()) availableCategories.put("uncategorised", "OTHER / UNCATEGORISED");
 
-                // Sorting is expensive for large provider lists. Only re-sort when the
-                // user changes A-Z / Z-A, not every time a category or page is selected.
-                final boolean[] sortedDescending = {isSortDescending()};
-                if (sortedDescending[0]) channels.sort((a, b) -> compareForSort(a[0], b[0]));
-                Runnable render = new Runnable() {
-                    @Override public void run() {
-                        boolean descendingNow = isSortDescending();
-                        if (sortedDescending[0] != descendingNow) {
-                            channels.sort((a, b) -> compareForSort(a[0], b[0]));
-                            sortedDescending[0] = descendingNow;
+                final boolean[] sortedDescending = {initialDescending};
+                final ArrayList<String[]> filtered = new ArrayList<>();
+                final MediaListAdapter adapter = new MediaListAdapter(filtered, true, false, null);
+                listView.setAdapter(adapter);
+
+                Runnable applyFilter = () -> {
+                    filtered.clear();
+                    for (String[] channel : channels) {
+                        if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
+                    }
+                    adapter.notifyDataSetChanged();
+                    status.setText(filtered.size() + " channels • " + categories.size() + " provider categories");
+                    if (!lastPlayedChannelName.isEmpty()) {
+                        for (int i = 0; i < filtered.size(); i++) {
+                            if (filtered.get(i)[0].equals(lastPlayedChannelName)) {
+                                listView.setSelection(i);
+                                break;
+                            }
                         }
-                        ArrayList<String[]> filtered = new ArrayList<>();
-                        for (String[] channel : channels) {
-                            if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
-                        }
-                        int totalPages = Math.max(1, (filtered.size() + pageSize - 1) / pageSize);
-                        currentPage[0] = Math.max(0, Math.min(currentPage[0], totalPages - 1));
-                        int from = currentPage[0] * pageSize;
-                        int to = Math.min(from + pageSize, filtered.size());
-                        channelContainer.removeAllViews();
-                        for (int i = from; i < to; i++) {
-                            String[] channel = filtered.get(i);
-                            // Diagnostic: skip channel-logo HTTP requests on category rebuilds to isolate the freeze/crash.
-                            TextView playButton = addMediaRowReturningPlay(channelContainer, channel[0], channel[1], channel[2], "", channel[5], false);
-                            if (channel[0].equals(lastPlayedChannelName)) playButton.requestFocus();
-                        }
-                        status.setText(filtered.size() + " channels • " + categories.size() + " provider categories • 50 channels per page");
-                        pageLabel.setText("Page " + (currentPage[0] + 1) + " of " + totalPages);
-                        previous.setEnabled(currentPage[0] > 0);
-                        previous.setAlpha(currentPage[0] > 0 ? 1f : 0.45f);
-                        next.setEnabled(currentPage[0] < totalPages - 1);
-                        next.setAlpha(currentPage[0] < totalPages - 1 ? 1f : 0.45f);
+                    } else if (!filtered.isEmpty()) {
+                        listView.setSelection(0);
                     }
                 };
 
-                addSortControl(page, render);
+                TextView sortButton = addSortControl(controlsRow, () -> {
+                    final boolean descendingNow = isSortDescending();
+                    if (sortedDescending[0] == descendingNow) {
+                        applyFilter.run();
+                        return;
+                    }
+                    status.setText("Sorting " + channels.size() + " channels…");
+                    playlistExecutor.execute(() -> {
+                        channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                        runOnUiThread(() -> {
+                            if (isFinishing() || page.getParent() == null) return;
+                            sortedDescending[0] = descendingNow;
+                            applyFilter.run();
+                        });
+                    });
+                });
+                LinearLayout.LayoutParams sortLp = params(155, 40);
+                sortLp.leftMargin = dp(10);
+                sortButton.setLayoutParams(sortLp);
+
                 categoryBar.removeAllViews();
                 final ArrayList<String> categoryIds = new ArrayList<>(availableCategories.keySet());
                 final ArrayList<TextView> categoryChips = new ArrayList<>();
@@ -730,18 +890,15 @@ public class MainActivity extends Activity {
                     chip.setOnClickListener(v -> {
                         selectedCategory[0] = categoryId;
                         providerSelectedCategory = categoryId;
-                        currentPage[0] = 0;
                         providerCurrentPage = 0;
                         for (int j = 0; j < categoryChips.size(); j++) {
                             categoryChips.get(j).setBackground(round(
                                 categoryId.equals(categoryIds.get(j)) ? RED : PANEL_LIGHT, 10));
                         }
-                        render.run();
+                        applyFilter.run();
                     });
                 }
-                previous.setOnClickListener(v -> { currentPage[0]--; providerCurrentPage = currentPage[0]; render.run(); });
-                next.setOnClickListener(v -> { currentPage[0]++; providerCurrentPage = currentPage[0]; render.run(); });
-                render.run();
+                applyFilter.run();
             });
         });
     }
@@ -870,6 +1027,230 @@ public class MainActivity extends Activity {
         return page;
     }
 
+    private LinearLayout pageContainer(LinearLayout root) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(28), dp(16), dp(28), dp(16));
+        root.addView(page, new LinearLayout.LayoutParams(0, -1, 1));
+        return page;
+    }
+
+    private ListView createChannelListView() {
+        ListView listView = new ListView(this);
+        listView.setDivider(null);
+        listView.setDividerHeight(dp(10));
+        listView.setSelector(android.R.color.transparent);
+        listView.setItemsCanFocus(true);
+        listView.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        listView.setClipToPadding(false);
+        listView.setPadding(0, dp(4), 0, dp(12));
+        return listView;
+    }
+
+    private void loadChannelLogo(TextView logoView, String name, String logoUrl, int sizeDp) {
+        String cleanUrl = logoUrl == null ? "" : logoUrl.trim();
+        logoView.setTag(cleanUrl);
+        logoView.setText(channelInitials(name));
+        logoView.setBackground(round(PANEL_LIGHT, sizeDp < 48 ? 7 : 8));
+        if (cleanUrl.isEmpty()) return;
+
+        Bitmap cached = logoCache == null ? null : logoCache.get(cleanUrl);
+        if (cached != null && !cached.isRecycled()) {
+            logoView.setText("");
+            logoView.setBackground(new BitmapDrawable(getResources(), cached));
+            return;
+        }
+
+        final int targetPx = Math.max(32, dp(sizeDp));
+        imageExecutor.execute(() -> {
+            if (!cleanUrl.equals(logoView.getTag())) return;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(cleanUrl).openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 CanadianIPTV/0.4");
+                byte[] bytes;
+                try (java.io.InputStream stream = conn.getInputStream()) {
+                    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    int read;
+                    int total = 0;
+                    final int maxBytes = 2 * 1024 * 1024;
+                    while ((read = stream.read(chunk)) != -1) {
+                        total += read;
+                        if (total > maxBytes) return;
+                        buffer.write(chunk, 0, read);
+                    }
+                    bytes = buffer.toByteArray();
+                }
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return;
+
+                int sampleSize = 1;
+                while ((bounds.outWidth / sampleSize) > targetPx * 2 || (bounds.outHeight / sampleSize) > targetPx * 2) {
+                    sampleSize *= 2;
+                }
+                BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+                decodeOpts.inSampleSize = sampleSize;
+                decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decodeOpts);
+                if (bitmap == null) return;
+                if (logoCache != null) logoCache.put(cleanUrl, bitmap);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && cleanUrl.equals(logoView.getTag())) {
+                        logoView.setText("");
+                        logoView.setBackground(new BitmapDrawable(getResources(), bitmap));
+                    }
+                });
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private interface MediaRowAction {
+        void onPlay(String[] item, TextView playButton);
+    }
+
+    private static class MediaRowHolder {
+        TextView logo;
+        TextView name;
+        TextView detail;
+        TextView nowNext;
+        TextView fav;
+        TextView details;
+        TextView play;
+    }
+
+    private class MediaListAdapter extends BaseAdapter {
+        private final ArrayList<String[]> items;
+        private final boolean showEpgDetails;
+        private final boolean seriesMode;
+        private final MediaRowAction customAction;
+
+        MediaListAdapter(ArrayList<String[]> items, boolean showEpgDetails, boolean seriesMode, MediaRowAction customAction) {
+            this.items = items;
+            this.showEpgDetails = showEpgDetails;
+            this.seriesMode = seriesMode;
+            this.customAction = customAction;
+        }
+
+        @Override public int getCount() { return items.size(); }
+        @Override public Object getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override public View getView(int position, View convertView, ViewGroup parent) {
+            MediaRowHolder holder;
+            if (convertView == null) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(16), dp(10), dp(12), dp(10));
+                row.setBackground(round(PANEL, 12));
+                row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(showEpgDetails ? 100 : 76)));
+                row.setFocusable(false);
+                row.setClickable(false);
+
+                holder = new MediaRowHolder();
+                holder.logo = text("", 17, WHITE, true);
+                holder.logo.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams logoParams = params(54, 54);
+                logoParams.rightMargin = dp(14);
+                row.addView(holder.logo, logoParams);
+
+                LinearLayout info = new LinearLayout(MainActivity.this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                holder.name = text("", 16, WHITE, true);
+                holder.name.setMaxLines(1);
+                info.addView(holder.name);
+                holder.detail = text("", 12, MUTED, false);
+                holder.detail.setMaxLines(1);
+                LinearLayout.LayoutParams subp = params(-1, -2);
+                subp.topMargin = dp(4);
+                info.addView(holder.detail, subp);
+
+                if (showEpgDetails) {
+                    holder.nowNext = text("NOW / NEXT: Open DETAILS for programme information", 11, MUTED, false);
+                    holder.nowNext.setMaxLines(1);
+                    LinearLayout.LayoutParams ep = params(-1, -2);
+                    ep.topMargin = dp(3);
+                    info.addView(holder.nowNext, ep);
+                }
+
+                holder.fav = actionCard("☆", false);
+                holder.fav.setTextSize(23);
+                LinearLayout.LayoutParams fp = params(52, 46);
+                fp.rightMargin = dp(8);
+                row.addView(holder.fav, fp);
+
+                if (showEpgDetails) {
+                    holder.details = actionCard("DETAILS", false);
+                    holder.details.setTextSize(11);
+                    LinearLayout.LayoutParams detailsParams = params(82, 42);
+                    detailsParams.rightMargin = dp(6);
+                    row.addView(holder.details, detailsParams);
+                }
+
+                holder.play = actionCard(seriesMode ? "EPISODES" : "▶  PLAY", true);
+                row.addView(holder.play, params(seriesMode ? 112 : 92, 42));
+
+                row.setTag(holder);
+                convertView = row;
+            } else {
+                holder = (MediaRowHolder) convertView.getTag();
+            }
+
+            String[] item = items.get(position);
+            String name = item[0];
+            String detail = item[1];
+            String url = item[2];
+            String logoUrl = item.length > 3 ? item[3] : "";
+            String epgStreamId = (showEpgDetails && item.length > 5) ? item[5] : "";
+
+            holder.name.setText(name);
+            holder.detail.setText(detail);
+            loadChannelLogo(holder.logo, name, logoUrl, 54);
+
+            holder.fav.setText(favourites.contains(name) ? "★" : "☆");
+            holder.fav.setContentDescription("Add " + name + " to favourites");
+            holder.fav.setOnClickListener(v -> {
+                if (favourites.contains(name)) {
+                    favourites.remove(name);
+                    favouriteUrls.remove(name);
+                } else {
+                    favourites.add(name);
+                    favouriteUrls.put(name, url);
+                }
+                getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                    .putStringSet("favourites", new LinkedHashSet<>(favourites))
+                    .putString("url_" + name, favourites.contains(name) ? url : "")
+                    .apply();
+                holder.fav.setText(favourites.contains(name) ? "★" : "☆");
+            });
+
+            if (holder.details != null) {
+                boolean hasStreamId = !epgStreamId.isEmpty();
+                holder.details.setVisibility(hasStreamId ? View.VISIBLE : View.GONE);
+                if (holder.nowNext != null) {
+                    holder.nowNext.setVisibility(hasStreamId ? View.VISIBLE : View.GONE);
+                }
+                holder.details.setOnClickListener(v -> loadProgrammeDetails(name, epgStreamId));
+            }
+
+            if (customAction != null) {
+                holder.play.setOnClickListener(v -> customAction.onPlay(item, holder.play));
+            } else {
+                holder.play.setOnClickListener(v -> playDemo(name, url));
+            }
+            return convertView;
+        }
+    }
+
     private void addPageHeader(LinearLayout page, String section, String heading, String subtitle) {
         TextView top = text(section, 13, MUTED, true);
         top.setLetterSpacing(0.16f);
@@ -886,25 +1267,53 @@ public class MainActivity extends Activity {
 
     private void showLiveTv() {
         LinearLayout root = createRoot("LIVE TV");
-        LinearLayout page = pageContent(root);
+        LinearLayout page = pageContainer(root);
         addPageHeader(page, "LIVE TV", "Free Canadian channels", "Official free streams listed by the Free-TV project. Some channels may be geo-blocked or temporarily offline.");
         TextView status = text("Loading Canadian channel list…", 14, MUTED, false);
         LinearLayout.LayoutParams statusParams = params(-1, -2);
-        statusParams.topMargin = dp(16);
+        statusParams.topMargin = dp(10);
         page.addView(status, statusParams);
+
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsParams = params(-1, 48);
+        actionsParams.topMargin = dp(10);
+        page.addView(actionsRow, actionsParams);
+
         TextView reload = actionCard("↻  RELOAD CHANNELS", true);
-        LinearLayout.LayoutParams reloadParams = params(220, 42);
-        reloadParams.topMargin = dp(10);
-        page.addView(reload, reloadParams);
-        reload.setOnClickListener(v -> loadCanadianChannels(page, status));
+        actionsRow.addView(reload, params(210, 42));
         TextView demo = actionCard("▶  OPEN DEMO STREAMS", false);
-        LinearLayout.LayoutParams demoParams = params(220, 42);
-        demoParams.topMargin = dp(8);
-        page.addView(demo, demoParams);
+        LinearLayout.LayoutParams demoParams = params(210, 42);
+        demoParams.leftMargin = dp(10);
+        actionsRow.addView(demo, demoParams);
         demo.setOnClickListener(v -> showDemoLiveTv());
+
+        ListView listView = createChannelListView();
+        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+        listParams.topMargin = dp(8);
+        page.addView(listView, listParams);
+
+        final ArrayList<String[]> channels = new ArrayList<>();
+        final MediaListAdapter adapter = new MediaListAdapter(channels, false, false, null);
+        listView.setAdapter(adapter);
+
+        TextView sortButton = addSortControl(actionsRow, () -> {
+            playlistExecutor.execute(() -> {
+                channels.sort((a, b) -> compareForSort(a[0], b[0]));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && page.getParent() != null) adapter.notifyDataSetChanged();
+                });
+            });
+        });
+        LinearLayout.LayoutParams sortLp = params(160, 42);
+        sortLp.leftMargin = dp(10);
+        sortButton.setLayoutParams(sortLp);
+
+        reload.setOnClickListener(v -> loadCanadianChannels(page, status, channels, adapter));
         setContentView(root);
         focusFirst(root);
-        loadCanadianChannels(page, status);
+        loadCanadianChannels(page, status, channels, adapter);
     }
 
     private void showDemoLiveTv() {
@@ -915,10 +1324,10 @@ public class MainActivity extends Activity {
             });
     }
 
-    private void loadCanadianChannels(LinearLayout page, TextView status) {
+    private void loadCanadianChannels(LinearLayout page, TextView status, ArrayList<String[]> channels, MediaListAdapter adapter) {
         status.setText("Loading Canadian channel list…");
         playlistExecutor.execute(() -> {
-            ArrayList<String[]> channels = new ArrayList<>();
+            ArrayList<String[]> loaded = new ArrayList<>();
             String error = null;
             HttpURLConnection connection = null;
             try {
@@ -943,7 +1352,7 @@ public class MainActivity extends Activity {
                             if ("canada".equalsIgnoreCase(group.trim())) {
                                 String detail = "Canada";
                                 if (!logo.isEmpty()) detail += " • Logo available";
-                                channels.add(new String[]{name, detail, line, logo});
+                                loaded.add(new String[]{name, detail, line, logo});
                             }
                             name = null;
                             group = "";
@@ -956,27 +1365,22 @@ public class MainActivity extends Activity {
             } finally {
                 if (connection != null) connection.disconnect();
             }
+            if (error == null) loaded.sort((a, b) -> compareForSort(a[0], b[0]));
             final String problem = error;
             runOnUiThread(() -> {
-                if (page.getParent() == null) return;
-                int first = page.indexOfChild(status);
-                while (page.getChildCount() > first + 3) page.removeViewAt(first + 3);
+                if (isFinishing() || page.getParent() == null) return;
                 if (problem != null) {
                     status.setText("Could not load playlist: " + problem + ". Check the TV's internet connection and try reload.");
                     return;
                 }
-                status.setText(channels.size() + " Canadian channels found • Select a channel to play");
-                LinearLayout rows = new LinearLayout(this);
-                rows.setOrientation(LinearLayout.VERTICAL);
-                page.addView(rows, params(-1, -2));
-                Runnable render = () -> {
-                    channels.sort((a, b) -> compareForSort(a[0], b[0]));
-                    rows.removeAllViews();
-                    for (String[] channel : channels) addMediaRow(rows, channel[0], channel[1], channel[2], channel.length > 3 ? channel[3] : "");
-                };
-                addSortControl(page, render);
-                render.run();
-                if (channels.isEmpty()) status.setText("The playlist loaded, but no entries were tagged Canada.");
+                channels.clear();
+                channels.addAll(loaded);
+                adapter.notifyDataSetChanged();
+                if (channels.isEmpty()) {
+                    status.setText("The playlist loaded, but no entries were tagged Canada.");
+                } else {
+                    status.setText(channels.size() + " Canadian channels found • Select a channel to play");
+                }
             });
         });
     }
@@ -990,47 +1394,51 @@ public class MainActivity extends Activity {
         return end < 0 ? "" : line.substring(start, end);
     }
 
+    private static class GuideRowHolder {
+        TextView logo;
+        TextView name;
+        TextView now;
+        TextView upcoming;
+    }
+
     private void showTvGuide() {
         LinearLayout root = createRoot("GUIDE");
-        LinearLayout page = pageContent(root);
+        LinearLayout page = pageContainer(root);
         addPageHeader(page, "TV GUIDE", "What's on now and next",
             "Filter the guide by your provider's channel categories.");
         TextView status = text("Loading channel guide…", 14, MUTED, false);
         LinearLayout.LayoutParams statusParams = params(-1, -2);
         statusParams.topMargin = dp(10);
         page.addView(status, statusParams);
+
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ctrlParams = params(-1, 48);
+        ctrlParams.topMargin = dp(10);
+        page.addView(controlsRow, ctrlParams);
+
         HorizontalScrollView filterScroll = new HorizontalScrollView(this);
         filterScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout filters = new LinearLayout(this);
         filters.setOrientation(LinearLayout.HORIZONTAL);
         filterScroll.addView(filters);
-        LinearLayout.LayoutParams filterParams = params(-1, 48);
-        filterParams.topMargin = dp(10);
-        page.addView(filterScroll, filterParams);
+        controlsRow.addView(filterScroll, new LinearLayout.LayoutParams(0, 48, 1f));
+
         LinearLayout headings = new LinearLayout(this);
         headings.setOrientation(LinearLayout.HORIZONTAL);
-        headings.setPadding(dp(12), dp(10), dp(12), dp(10));
-        headings.addView(text("CHANNEL", 11, MUTED, true), new LinearLayout.LayoutParams(dp(190), -2));
+        headings.setPadding(dp(12), dp(8), dp(12), dp(6));
+        headings.addView(text("CHANNEL", 11, MUTED, true), new LinearLayout.LayoutParams(dp(205), -2));
         headings.addView(text("NOW PLAYING", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 1));
         headings.addView(text("UP NEXT", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 1));
         page.addView(headings, params(-1, -2));
-        LinearLayout rows = new LinearLayout(this);
-        rows.setOrientation(LinearLayout.VERTICAL);
-        page.addView(rows, params(-1, -2));
-        LinearLayout pager = new LinearLayout(this);
-        pager.setOrientation(LinearLayout.HORIZONTAL);
-        pager.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams pagerParams = params(-1, 48);
-        pagerParams.topMargin = dp(12);
-        page.addView(pager, pagerParams);
-        TextView previous = actionCard("◀  PREVIOUS", false);
-        TextView pageLabel = text("Page 1", 13, MUTED, true);
-        pageLabel.setGravity(Gravity.CENTER);
-        TextView next = actionCard("NEXT  ▶", true);
-        pager.addView(previous, params(150, 42));
-        pager.addView(pageLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        pager.addView(next, params(150, 42));
+
+        ListView listView = createChannelListView();
+        listView.setDividerHeight(dp(5));
+        page.addView(listView, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(root);
+        focusFirst(root);
+
         playlistExecutor.execute(() -> {
             ArrayList<String[]> allChannels = new ArrayList<>();
             LinkedHashMap<String, String> categoryNames = new LinkedHashMap<>();
@@ -1047,25 +1455,20 @@ public class MainActivity extends Activity {
             if (problem == null) allChannels.sort((a, b) -> compareForSort(a[0], b[0]));
             final String error = problem;
             runOnUiThread(() -> {
-                if (isFinishing()) return;
+                if (isFinishing() || page.getParent() == null) return;
                 status.setText(error == null ? allChannels.size() + " channels in your provider guide" : "Could not load guide: " + error);
                 if (error != null || allChannels.isEmpty()) return;
-                final int pageSize = 25;
+
                 final String[] selectedCategory = {""};
-                final int[] currentPage = {0};
-                Runnable render = new Runnable() {
-                    @Override public void run() {
-                        ArrayList<String[]> filtered = new ArrayList<>();
-                        for (String[] channel : allChannels) {
-                            if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
-                        }
-                        rows.removeAllViews();
-                        int totalPages = Math.max(1, (filtered.size() + pageSize - 1) / pageSize);
-                        currentPage[0] = Math.max(0, Math.min(currentPage[0], totalPages - 1));
-                        int from = currentPage[0] * pageSize;
-                        int to = Math.min(filtered.size(), from + pageSize);
-                        for (int i = from; i < to; i++) {
-                            String[] channel = filtered.get(i);
+                final ArrayList<String[]> filtered = new ArrayList<>();
+                final BaseAdapter adapter = new BaseAdapter() {
+                    @Override public int getCount() { return filtered.size(); }
+                    @Override public Object getItem(int position) { return filtered.get(position); }
+                    @Override public long getItemId(int position) { return position; }
+
+                    @Override public View getView(int position, View convertView, ViewGroup parent) {
+                        GuideRowHolder holder;
+                        if (convertView == null) {
                             LinearLayout row = new LinearLayout(MainActivity.this);
                             row.setOrientation(LinearLayout.HORIZONTAL);
                             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1073,73 +1476,71 @@ public class MainActivity extends Activity {
                             row.setBackground(round(PANEL, 9));
                             row.setFocusable(true);
                             row.setClickable(true);
+                            row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(76)));
                             row.setOnFocusChangeListener((view, hasFocus) ->
                                 view.setBackground(round(hasFocus ? RED : PANEL, 9)));
-                            row.setOnClickListener(v -> playDemo(channel[0], channel[2]));
-                            LinearLayout.LayoutParams rowParams = params(-1, 76);
-                            rowParams.topMargin = dp(5);
-                            rows.addView(row, rowParams);
+
+                            holder = new GuideRowHolder();
                             LinearLayout channelInfo = new LinearLayout(MainActivity.this);
                             channelInfo.setOrientation(LinearLayout.HORIZONTAL);
                             channelInfo.setGravity(Gravity.CENTER_VERTICAL);
                             row.addView(channelInfo, new LinearLayout.LayoutParams(dp(205), -2));
-                            TextView logo = text(channelInitials(channel[0]), 12, WHITE, true);
-                            logo.setGravity(Gravity.CENTER);
-                            logo.setBackground(round(PANEL_LIGHT, 7));
-                            channelInfo.addView(logo, params(42, 42));
-                            String logoUrl = channel[3];
-                            if (logoUrl != null && !logoUrl.trim().isEmpty()) {
-                                logo.setTag(logoUrl);
-                                imageExecutor.execute(() -> {
-                                    try {
-                                        HttpURLConnection conn = (HttpURLConnection) new URL(logoUrl).openConnection();
-                                        conn.setConnectTimeout(5000);
-                                        conn.setReadTimeout(7000);
-                                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 CanadianIPTV/0.4");
-                                        Bitmap bitmap;
-                                        try (java.io.InputStream stream = conn.getInputStream()) {
-                                            bitmap = BitmapFactory.decodeStream(stream);
-                                        } finally { conn.disconnect(); }
-                                        if (bitmap != null) runOnUiThread(() -> {
-                                            if (logoUrl.equals(logo.getTag())) {
-                                                logo.setText("");
-                                                logo.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(), bitmap));
-                                            }
-                                        });
-                                    } catch (Exception ignored) { }
-                                });
-                            }
+
+                            holder.logo = text("", 12, WHITE, true);
+                            holder.logo.setGravity(Gravity.CENTER);
+                            channelInfo.addView(holder.logo, params(42, 42));
+
                             LinearLayout channelText = new LinearLayout(MainActivity.this);
                             channelText.setOrientation(LinearLayout.VERTICAL);
                             LinearLayout.LayoutParams channelTextParams = new LinearLayout.LayoutParams(0, -2, 1);
                             channelTextParams.leftMargin = dp(8);
                             channelInfo.addView(channelText, channelTextParams);
-                            TextView channelName = text(channel[0], 12, WHITE, true);
-                            channelName.setMaxLines(2);
-                            channelText.addView(channelName);
+                            holder.name = text("", 12, WHITE, true);
+                            holder.name.setMaxLines(2);
+                            channelText.addView(holder.name);
 
-                            TextView now = text("Loading…", 12, MUTED, false);
-                            TextView upcoming = text("Loading…", 12, MUTED, false);
-                            row.addView(now, new LinearLayout.LayoutParams(0, -2, 1));
-                            row.addView(upcoming, new LinearLayout.LayoutParams(0, -2, 1));
-                            loadGuidePair(now, upcoming, channel[1]);
+                            holder.now = text("Loading…", 12, MUTED, false);
+                            holder.now.setMaxLines(3);
+                            holder.upcoming = text("Loading…", 12, MUTED, false);
+                            holder.upcoming.setMaxLines(3);
+                            row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, 1));
+                            row.addView(holder.upcoming, new LinearLayout.LayoutParams(0, -2, 1));
+
+                            row.setTag(holder);
+                            convertView = row;
+                        } else {
+                            holder = (GuideRowHolder) convertView.getTag();
                         }
-                        status.setText(filtered.size() + " channels • " + allChannels.size() + " total");
-                        pageLabel.setText("Page " + (currentPage[0] + 1) + " of " + totalPages);
-                        previous.setEnabled(currentPage[0] > 0);
-                        previous.setAlpha(currentPage[0] > 0 ? 1f : 0.45f);
-                        next.setEnabled(currentPage[0] < totalPages - 1);
-                        next.setAlpha(currentPage[0] < totalPages - 1 ? 1f : 0.45f);
+
+                        String[] channel = filtered.get(position);
+                        convertView.setOnClickListener(v -> playDemo(channel[0], channel[2]));
+                        holder.name.setText(channel[0]);
+                        loadChannelLogo(holder.logo, channel[0], channel[3], 42);
+                        holder.now.setText("Loading…");
+                        holder.upcoming.setText("Loading…");
+                        loadGuidePair(holder.now, holder.upcoming, channel[1]);
+                        return convertView;
                     }
                 };
+                listView.setAdapter(adapter);
+
+                Runnable applyFilter = () -> {
+                    filtered.clear();
+                    for (String[] channel : allChannels) {
+                        if (selectedCategory[0].isEmpty() || selectedCategory[0].equals(channel[4])) filtered.add(channel);
+                    }
+                    adapter.notifyDataSetChanged();
+                    status.setText(filtered.size() + " channels • " + allChannels.size() + " total");
+                    if (!filtered.isEmpty()) listView.setSelection(0);
+                };
+
                 TextView all = actionCard("ALL CHANNELS", true);
                 all.setTextSize(11);
                 filters.addView(all, params(-2, 38));
                 all.setOnClickListener(v -> {
                     selectedCategory[0] = "";
-                    currentPage[0] = 0;
                     for (int j = 0; j < filters.getChildCount(); j++) filters.getChildAt(j).setBackground(round(j == 0 ? RED : PANEL_LIGHT, 9));
-                    render.run();
+                    applyFilter.run();
                 });
                 for (java.util.Map.Entry<String, String> entry : categoryNames.entrySet()) {
                     String categoryId = entry.getKey();
@@ -1150,27 +1551,32 @@ public class MainActivity extends Activity {
                     filters.addView(chip, chipParams);
                     chip.setOnClickListener(v -> {
                         selectedCategory[0] = categoryId;
-                        currentPage[0] = 0;
                         for (int j = 0; j < filters.getChildCount(); j++) filters.getChildAt(j).setBackground(round(filters.getChildAt(j) == chip ? RED : PANEL_LIGHT, 9));
-                        render.run();
+                        applyFilter.run();
                     });
                 }
-                addSortControl(page, () -> {
-                    currentPage[0] = 0;
+                TextView sortButton = addSortControl(controlsRow, () -> {
+                    status.setText("Sorting " + allChannels.size() + " channels…");
                     playlistExecutor.execute(() -> {
                         allChannels.sort((a, b) -> compareForSort(a[0], b[0]));
-                        runOnUiThread(render::run);
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && page.getParent() != null) applyFilter.run();
+                        });
                     });
                 });
-                previous.setOnClickListener(v -> { currentPage[0]--; render.run(); });
-                next.setOnClickListener(v -> { currentPage[0]++; render.run(); });
-                render.run();
+                LinearLayout.LayoutParams sortLp = params(155, 38);
+                sortLp.leftMargin = dp(10);
+                sortButton.setLayoutParams(sortLp);
+                applyFilter.run();
             });
         });
     }
 
     private void loadGuidePair(TextView nowView, TextView nextView, String streamId) {
+        nowView.setTag(streamId);
+        nextView.setTag(streamId);
         epgExecutor.execute(() -> {
+            if (!streamId.equals(nowView.getTag())) return;
             String nowText = "No programme data";
             String nextText = "No upcoming data";
             try {
@@ -1193,7 +1599,7 @@ public class MainActivity extends Activity {
             final String nowResult = nowText;
             final String nextResult = nextText;
             runOnUiThread(() -> {
-                if (isFinishing()) return;
+                if (isFinishing() || !streamId.equals(nowView.getTag())) return;
                 nowView.setText(nowResult);
                 nextView.setText(nextResult);
             });
@@ -1221,13 +1627,20 @@ public class MainActivity extends Activity {
         java.io.File target = mediaCatalogCacheFile(series);
         java.io.File temp = new java.io.File(target.getParentFile(), target.getName() + ".tmp");
         try {
-            JSONArray list = new JSONArray();
-            for (String[] item : items) {
-                JSONObject row = new JSONObject(); row.put("name", item[0]); row.put("category", item[1]);
-                row.put("logo", item[3]); row.put("extension", item[4]);
-                row.put("id", item.length > 5 ? item[5] : (series ? item[2] : "")); list.put(row);
+            try (JsonWriter writer = new JsonWriter(new java.io.BufferedWriter(new java.io.FileWriter(temp)))) {
+                writer.beginArray();
+                for (String[] item : items) {
+                    writer.beginObject();
+                    writer.name("name").value(item[0]);
+                    writer.name("category").value(item[1]);
+                    writer.name("logo").value(item[3]);
+                    writer.name("extension").value(item[4]);
+                    writer.name("id").value(item.length > 5 ? item[5] : (series ? item[2] : ""));
+                    writer.endObject();
+                }
+                writer.endArray();
+                writer.flush();
             }
-            try (java.io.FileWriter writer = new java.io.FileWriter(temp)) { writer.write(list.toString()); writer.flush(); }
             if (target.exists() && !target.delete()) return false;
             return temp.renameTo(target);
         } catch (Exception ignored) {
@@ -1238,29 +1651,53 @@ public class MainActivity extends Activity {
 
     private boolean readMediaCatalogCache(ArrayList<String[]> items, boolean series) {
         java.io.File file = mediaCatalogCacheFile(series); if (!file.exists()) return false;
-        try {
-            StringBuilder json = new StringBuilder();
-            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(file))) { String line; while ((line = reader.readLine()) != null) json.append(line); }
-            JSONArray list = new JSONArray(json.toString());
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject row = list.optJSONObject(i); if (row == null) continue;
-                String id = row.optString("id", ""); if (id.isEmpty()) continue;
-                String ext = row.optString("extension", "mp4");
-                String url = series ? id : providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/" + id + "." + ext;
-                items.add(new String[]{row.optString("name", "Untitled"), row.optString("category", ""), url, row.optString("logo", ""), ext, id});
+        try (JsonReader reader = new JsonReader(new java.io.BufferedReader(new java.io.FileReader(file)))) {
+            reader.setLenient(true);
+            String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
+            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                    String id = "";
+                    String name = "Untitled";
+                    String category = "";
+                    String logo = "";
+                    String ext = "mp4";
+                    reader.beginObject();
+                    while (reader.hasNext()) {
+                        String key = reader.nextName();
+                        if ("id".equals(key)) id = readJsonScalar(reader);
+                        else if ("name".equals(key)) {
+                            String val = readJsonScalar(reader);
+                            if (!val.isEmpty()) name = val;
+                        } else if ("category".equals(key)) category = readJsonScalar(reader);
+                        else if ("logo".equals(key)) logo = readJsonScalar(reader);
+                        else if ("extension".equals(key)) {
+                            String val = readJsonScalar(reader);
+                            if (!val.isEmpty()) ext = val;
+                        } else reader.skipValue();
+                    }
+                    reader.endObject();
+                    if (id.isEmpty()) continue;
+                    String url = series ? id : moviePrefix + id + "." + ext;
+                    items.add(new String[]{name, category, url, logo, ext, id});
+                }
+                reader.endArray();
             }
             return !items.isEmpty();
         } catch (Exception e) { items.clear(); return false; }
     }
+
     private void loadProviderCatalog(boolean series) {
         String section = series ? "SERIES" : "MOVIES";
         LinearLayout root = createRoot(section);
-        LinearLayout page = pageContent(root);
+        LinearLayout page = pageContainer(root);
         TextView status = text("Loading provider catalogue…", 15, MUTED, false);
         LinearLayout.LayoutParams sp = params(-1, -2);
         sp.topMargin = dp(18);
         page.addView(status, sp);
         setContentView(root);
+        focusFirst(root);
         playlistExecutor.execute(() -> {
             ArrayList<String[]> items = new ArrayList<>();
             String problem = null;
@@ -1273,29 +1710,52 @@ public class MainActivity extends Activity {
                 // the user explicitly requested a manual refresh in Settings.
                 boolean loadedFromCache = hasSavedCache && savedAt > 0L;
                 if (!loadedFromCache) {
-                JSONArray list = new JSONArray(httpGet(providerServer + "/player_api.php" + credentials + "&action=" + action));
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject item = list.optJSONObject(i);
-                    if (item == null) continue;
-                    String id = item.optString(series ? "series_id" : "stream_id", "");
-                    if (id.isEmpty()) continue;
-                    String name = item.optString("name", series ? "Unnamed series" : "Unnamed movie");
-                    String category = item.optString("category_id", "");
-                    String logo = item.optString(series ? "cover" : "stream_icon", "");
-                    String ext = item.optString("container_extension", "mp4");
-                    if (ext.isEmpty() || "null".equalsIgnoreCase(ext)) ext = "mp4";
-                    String url = series ? id : providerServer + "/movie/" + pathPart(providerUser) + "/"
-                        + pathPart(providerPass) + "/" + id + "." + ext;
-                    items.add(new String[]{name, category, url, logo, ext, id});
-                }
-                if (writeMediaCatalogCache(items, series)) {
-                    getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                        .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
-                }
+                    String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
+                    HttpURLConnection conn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + action);
+                    try (JsonReader reader = new JsonReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        reader.setLenient(true);
+                        if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                            reader.beginArray();
+                            while (reader.hasNext()) {
+                                if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                                String id = "";
+                                String name = series ? "Unnamed series" : "Unnamed movie";
+                                String category = "";
+                                String logo = "";
+                                String ext = "mp4";
+                                reader.beginObject();
+                                while (reader.hasNext()) {
+                                    String key = reader.nextName();
+                                    if ((series ? "series_id" : "stream_id").equals(key)) id = readJsonScalar(reader);
+                                    else if ("name".equals(key)) {
+                                        String val = readJsonScalar(reader);
+                                        if (!val.isEmpty()) name = val;
+                                    } else if ("category_id".equals(key)) category = readJsonScalar(reader);
+                                    else if ((series ? "cover" : "stream_icon").equals(key)) logo = readJsonScalar(reader);
+                                    else if ("container_extension".equals(key)) {
+                                        String val = readJsonScalar(reader);
+                                        if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
+                                    } else reader.skipValue();
+                                }
+                                reader.endObject();
+                                if (id.isEmpty()) continue;
+                                String url = series ? id : moviePrefix + id + "." + ext;
+                                items.add(new String[]{name, category, url, logo, ext, id});
+                            }
+                            reader.endArray();
+                        }
+                    } finally {
+                        conn.disconnect();
+                    }
+                    if (writeMediaCatalogCache(items, series)) {
+                        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                            .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
+                    }
                 }
             } catch (Exception e) {
                 problem = safeError(e);
             }
+            if (problem == null) items.sort((a, b) -> compareForSort(a[0], b[0]));
             final String error = problem;
             runOnUiThread(() -> {
                 if (isFinishing() || page.getParent() == null) return;
@@ -1312,54 +1772,30 @@ public class MainActivity extends Activity {
                 }
                 addPageHeader(page, section, series ? "Your series library" : "Your movie library",
                     items.size() + " titles loaded from your provider.");
-                final int pageSize = 50;
-                final int[] current = {0};
-                LinearLayout rows = new LinearLayout(this);
-                rows.setOrientation(LinearLayout.VERTICAL);
-                page.addView(rows, params(-1, -2));
-                LinearLayout pager = new LinearLayout(this);
-                pager.setGravity(Gravity.CENTER_VERTICAL);
-                pager.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams pp = params(-1, 48);
-                pp.topMargin = dp(14);
-                page.addView(pager, pp);
-                TextView previous = actionCard("◀  PREVIOUS", false);
-                TextView label = text("", 13, MUTED, true);
-                label.setGravity(Gravity.CENTER);
-                TextView next = actionCard("NEXT  ▶", true);
-                pager.addView(previous, params(150, 42));
-                pager.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-                pager.addView(next, params(150, 42));
-                Runnable render = new Runnable() {
-                    @Override public void run() {
-                        items.sort((a, b) -> compareForSort(a[0], b[0]));
-                        rows.removeAllViews();
-                        int totalPages = Math.max(1, (items.size() + pageSize - 1) / pageSize);
-                        current[0] = Math.max(0, Math.min(current[0], totalPages - 1));
-                        int from = current[0] * pageSize;
-                        int to = Math.min(items.size(), from + pageSize);
-                        for (int i = from; i < to; i++) {
-                            String[] item = items.get(i);
-                            String category = item[1].isEmpty() ? "Provider catalogue" : "Category ID: " + item[1];
-                            if (series) {
-                                TextView open = addMediaRowReturningPlay(rows, item[0], category, "", item[3]);
-                                open.setText("EPISODES");
-                                open.setOnClickListener(v -> loadSeriesEpisodes(item[0], item[2]));
-                            } else {
-                                addMediaRow(rows, item[0], category, item[2], item[3]);
-                            }
-                        }
-                        label.setText("Page " + (current[0] + 1) + " of " + totalPages);
-                        previous.setEnabled(current[0] > 0);
-                        previous.setAlpha(current[0] > 0 ? 1f : 0.45f);
-                        next.setEnabled(current[0] < totalPages - 1);
-                        next.setAlpha(current[0] < totalPages - 1 ? 1f : 0.45f);
-                    }
-                };
-                addSortControl(page, () -> { current[0] = 0; render.run(); });
-                previous.setOnClickListener(v -> { current[0]--; render.run(); });
-                next.setOnClickListener(v -> { current[0]++; render.run(); });
-                render.run();
+
+                final ArrayList<String[]> displayItems = new ArrayList<>(items.size());
+                for (String[] item : items) {
+                    String category = item[1].isEmpty() ? "Provider catalogue" : "Category ID: " + item[1];
+                    displayItems.add(new String[]{item[0], category, item[2], item[3]});
+                }
+
+                final MediaListAdapter adapter = new MediaListAdapter(displayItems, false, series,
+                    series ? (item, btn) -> loadSeriesEpisodes(item[0], item[2]) : null);
+
+                addSortControl(page, () -> {
+                    playlistExecutor.execute(() -> {
+                        displayItems.sort((a, b) -> compareForSort(a[0], b[0]));
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && page.getParent() != null) adapter.notifyDataSetChanged();
+                        });
+                    });
+                });
+
+                ListView listView = createChannelListView();
+                LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+                listParams.topMargin = dp(8);
+                page.addView(listView, listParams);
+                listView.setAdapter(adapter);
             });
         });
     }
@@ -1515,34 +1951,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams logoParams = params(54, 54);
         logoParams.rightMargin = dp(14);
         row.addView(logoFallback, logoParams);
-
-        if (logoUrl != null && !logoUrl.trim().isEmpty()) {
-            logoFallback.setTag(logoUrl);
-            imageExecutor.execute(() -> {
-                try {
-                    HttpURLConnection conn = (HttpURLConnection) new URL(logoUrl).openConnection();
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(12000);
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 CanadianIPTV/0.4");
-                    android.graphics.Bitmap bitmap;
-                    try (java.io.InputStream stream = conn.getInputStream()) {
-                        bitmap = BitmapFactory.decodeStream(stream);
-                    } finally { conn.disconnect(); }
-                    if (bitmap != null) runOnUiThread(() -> {
-                        if (logoUrl.equals(logoFallback.getTag())) {
-                            logoFallback.setText("");
-                            logoFallback.setBackgroundColor(Color.TRANSPARENT);
-                            logoFallback.setCompoundDrawables(null, null, null, null);
-                            logoFallback.setBackground(round(PANEL_LIGHT, 8));
-                            logoFallback.setText("");
-                            logoFallback.setCompoundDrawablePadding(0);
-                            logoFallback.setPadding(0, 0, 0, 0);
-                            logoFallback.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(), bitmap));
-                        }
-                    });
-                } catch (Exception ignored) { }
-            });
-        }
+        loadChannelLogo(logoFallback, name, logoUrl, 54);
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -2188,11 +2597,20 @@ public class MainActivity extends Activity {
 
     private String channelSortKey(String value) {
         String name = value == null ? "" : value.trim();
-        name = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKD)
-            .replaceAll("\\p{M}+", "")
-            .toLowerCase(java.util.Locale.ROOT);
+        boolean ascii = true;
+        for (int i = 0; i < name.length(); i++) {
+            if (name.charAt(i) >= 128) {
+                ascii = false;
+                break;
+            }
+        }
+        if (!ascii) {
+            name = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKD);
+            name = COMBINING_MARKS.matcher(name).replaceAll("");
+        }
+        name = name.toLowerCase(java.util.Locale.ROOT);
         // Ignore provider-added bullets, brackets, emoji and spacing before the actual name.
-        name = name.replaceFirst("^[^\\p{L}\\p{N}]+", "");
+        name = LEADING_NON_ALNUM.matcher(name).replaceFirst("");
         return name;
     }
 
