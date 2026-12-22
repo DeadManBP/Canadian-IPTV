@@ -16,24 +16,42 @@ import android.widget.ImageView;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.HorizontalScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.widget.EditText;
 import android.text.InputType;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Tracks;
+import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DecoderCounters;
+import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -55,28 +73,53 @@ import android.util.Log;
 
 public class MainActivity extends Activity {
     private static final String PLAYBACK_TAG = "CanadianIPTVPlayback";
+    private static final long WATCHDOG_INTERVAL_MS = 3000L;
+    private static final long VIDEO_STALL_TIMEOUT_MS = 15000L;
+    private static final long VIDEO_STARTUP_TIMEOUT_MS = 25000L;
+    private static final int HEARTBEAT_EVERY_TICKS = 5;
 
     private void playbackLog(String message) {
         Log.i(PLAYBACK_TAG, message);
     }
 
+    private void pausePlaybackForLifecycle(String reason) {
+        if (playerOpen && activePlayer != null && activePlayer.getPlayWhenReady()) {
+            playerPausedByLifecycle = true;
+            stopPlaybackWatchdog();
+            activePlayer.pause();
+            playbackLog("LIFECYCLE paused player reason=" + reason);
+        }
+    }
+
     @Override protected void onPause() {
         playbackLog("ACTIVITY onPause playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        pausePlaybackForLifecycle("onPause");
         super.onPause();
     }
 
     @Override protected void onResume() {
         super.onResume();
-        playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null) + " pausedByLifecycle=" + playerPausedByLifecycle);
+        if (playerOpen && activePlayer != null && playerPausedByLifecycle) {
+            playerPausedByLifecycle = false;
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            activePlayer.play();
+            if (playbackWatchdogStarter != null) playbackWatchdogStarter.run();
+            playbackLog("LIFECYCLE resumed player");
+        }
     }
 
     @Override protected void onStop() {
         playbackLog("ACTIVITY onStop playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        pausePlaybackForLifecycle("onStop");
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         super.onStop();
     }
 
     @Override protected void onDestroy() {
         playbackLog("ACTIVITY onDestroy finishing=" + isFinishing() + " changingConfig=" + isChangingConfigurations());
+        playerOpen = false;
+        releaseActivePlayer();
         super.onDestroy();
     }
 
@@ -106,8 +149,10 @@ public class MainActivity extends Activity {
     private ExoPlayer activePlayer;
     private PlayerView activePlayerView;
     private boolean playerOpen = false;
+    private boolean playerPausedByLifecycle = false;
     private Handler playbackWatchdogHandler;
     private Runnable playbackWatchdogRunnable;
+    private Runnable playbackWatchdogStarter;
     private LinearLayout activeRoot;
     private LinearLayout navigationRail;
     private boolean navigationRailHidden = false;
@@ -1690,29 +1735,138 @@ public class MainActivity extends Activity {
         playbackWatchdogHandler = null;
     }
 
-    private void playDemo(String title, String url) {
-        playbackLog("PLAY start channel=" + title + " oldPlayerPresent=" + (activePlayer != null));
+    private void releaseActivePlayer() {
         stopPlaybackWatchdog();
-        lastPlayedChannelName = title;
-        // Keep hardware acceleration as the normal path, but allow Media3 to try
-        // alternate available decoders when the device's preferred codec fails.
-        if (activePlayerView != null) activePlayerView.setPlayer(null);
-        if (activePlayer != null) {
-            activePlayer.release();
-            activePlayer = null;
+        playbackWatchdogStarter = null;
+        playerPausedByLifecycle = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (activePlayerView != null) {
+            activePlayerView.setKeepScreenOn(false);
+            activePlayerView.setPlayer(null);
+            activePlayerView = null;
         }
+        if (activePlayer != null) {
+            ExoPlayer toRelease = activePlayer;
+            activePlayer = null;
+            toRelease.pause();
+            toRelease.stop();
+            toRelease.clearMediaItems();
+            toRelease.release();
+        }
+    }
 
+    private void exitPlayerToChannels() {
+        playerOpen = false;
+        releaseActivePlayer();
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        if (!providerServer.isEmpty() && !providerUser.isEmpty()) showProviderLiveTv();
+        else showHome();
+    }
+
+    private boolean isSoftwareDecoder(MediaCodecInfo info) {
+        if (info.softwareOnly) return true;
+        String name = info.name == null ? "" : info.name.toLowerCase(Locale.ROOT);
+        return name.startsWith("c2.android.") || name.startsWith("omx.google.");
+    }
+
+    private MediaCodecSelector buildMediaCodecSelector(boolean preferSoftwareVideo) {
+        if (!preferSoftwareVideo) return MediaCodecSelector.DEFAULT;
+        return (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
+            List<MediaCodecInfo> defaults = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                mimeType, requiresSecureDecoder, requiresTunnelingDecoder);
+            if (!MimeTypes.isVideo(mimeType) || defaults.isEmpty()) return defaults;
+            ArrayList<MediaCodecInfo> software = new ArrayList<>();
+            ArrayList<MediaCodecInfo> hardware = new ArrayList<>();
+            for (MediaCodecInfo info : defaults) {
+                if (isSoftwareDecoder(info)) software.add(info);
+                else hardware.add(info);
+            }
+            if (software.isEmpty()) return defaults;
+            software.addAll(hardware);
+            return software;
+        };
+    }
+
+    private boolean hasSelectedVideoTrack(Player player) {
+        for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_VIDEO && group.isSelected()) return true;
+        }
+        return false;
+    }
+
+    private String describeSelectedTracks(Tracks tracks) {
+        StringBuilder out = new StringBuilder();
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (!group.isSelected()) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i)) continue;
+                Format f = group.getTrackFormat(i);
+                if (out.length() > 0) out.append("; ");
+                if (group.getType() == C.TRACK_TYPE_VIDEO) {
+                    out.append("V[").append(f.sampleMimeType)
+                        .append(" ").append(f.width).append("x").append(f.height)
+                        .append(" fps=").append(f.frameRate)
+                        .append(" codecs=").append(f.codecs).append("]");
+                } else if (group.getType() == C.TRACK_TYPE_AUDIO) {
+                    out.append("A[").append(f.sampleMimeType)
+                        .append(" ").append(f.sampleRate).append("Hz")
+                        .append(" ch=").append(f.channelCount)
+                        .append(" codecs=").append(f.codecs).append("]");
+                }
+            }
+        }
+        return out.length() == 0 ? "none" : out.toString();
+    }
+
+    private void playDemo(String title, String url) {
+        playDemo(title, url, 0);
+    }
+
+    private void playDemo(String title, String url, int recoveryStage) {
+        final boolean compatMode = recoveryStage >= 2;
+        final String modeName = compatMode ? "compat(texture+sw)"
+            : (recoveryStage == 1 ? "retry(surface+hw)" : "normal(surface+hw)");
+        playbackLog("PLAY start channel=" + title + " mode=" + modeName + " oldPlayerPresent=" + (activePlayer != null));
+        releaseActivePlayer();
+        lastPlayedChannelName = title;
+
+        // Keep hardware acceleration as the normal path, allow decoder fallback,
+        // and switch to TextureView + software-preferred video decoding if hardware stalls repeatedly.
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this)
-            .setEnableDecoderFallback(true);
+            .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(buildMediaCodecSelector(compatMode));
+        DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
+            .setUserAgent("CanadianIPTV/0.4 AndroidTV")
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(15000)
+            .setAllowCrossProtocolRedirects(true);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(httpDataSourceFactory);
         androidx.media3.exoplayer.DefaultLoadControl loadControl =
             new androidx.media3.exoplayer.DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15000, 60000, 2500, 10000)
                 .build();
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build();
         ExoPlayer player = new ExoPlayer.Builder(this, renderers)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build();
         activePlayer = player;
-        PlayerView playerView = new PlayerView(this);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        PlayerView playerView;
+        if (compatMode) {
+            playerView = (PlayerView) getLayoutInflater().inflate(R.layout.player_view_texture, frame, false);
+        } else {
+            playerView = new PlayerView(this);
+        }
         activePlayerView = playerView;
         playerView.setPlayer(player);
         playerView.setUseController(true);
@@ -1720,21 +1874,21 @@ public class MainActivity extends Activity {
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         playerView.setResizeMode(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT);
         playerView.setBackgroundColor(Color.BLACK);
-
-        FrameLayout frame = new FrameLayout(this);
-        frame.setBackgroundColor(Color.BLACK);
+        playerView.setKeepScreenOn(true);
         frame.addView(playerView, new FrameLayout.LayoutParams(-1, -1));
 
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         View decor = getWindow().getDecorView();
         decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
             | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
 
         playerOpen = true;
-        playbackLog("PLAY setContentView playerOpen=true playerViewCreated=true");
+        playerPausedByLifecycle = false;
+        playbackLog("PLAY setContentView mode=" + modeName + " surface=" + (compatMode ? "TextureView" : "SurfaceView"));
         playerView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View v) {
-                playbackLog("VIEW PlayerView attached");
+                playbackLog("VIEW PlayerView attached mode=" + modeName);
             }
             @Override public void onViewDetachedFromWindow(View v) {
                 playbackLog("VIEW PlayerView detached playerOpen=" + playerOpen + " activePlayerMatches=" + (activePlayer == player));
@@ -1742,130 +1896,246 @@ public class MainActivity extends Activity {
         });
         setContentView(frame);
 
-        // Monitor ExoPlayer's playback clock instead of AnalyticsListener frame callbacks.
-        // The frame-processing callback is not a dependable heartbeat on every TV decoder.
-        final long[] lastPlaybackPosition = {player.getCurrentPosition()};
-        final long[] lastPlaybackProgressAt = {SystemClock.elapsedRealtime()};
-        final boolean[] recoveryAttempted = {false};
+        final AtomicLong lastCallbackFrameAt = new AtomicLong(0L);
+        final AtomicLong callbackFrameCount = new AtomicLong(0L);
+        final boolean[] firstFrameRendered = {false};
+        final String[] videoDecoderName = {"none"};
+        final String[] audioDecoderName = {"none"};
+        final int[] lastVideoSize = {0, 0};
+        final int[] lastSurfaceSize = {0, 0};
 
-        playbackWatchdogHandler = new Handler(Looper.getMainLooper());
-        playbackWatchdogRunnable = new Runnable() {
-            @Override public void run() {
-                if (activePlayer != player || !playerOpen) return;
-                long now = SystemClock.elapsedRealtime();
-                long currentPosition = player.getCurrentPosition();
-                if (player.getPlaybackState() == Player.STATE_READY && player.isPlaying()) {
-                    if (currentPosition > lastPlaybackPosition[0]) {
-                        lastPlaybackPosition[0] = currentPosition;
-                        lastPlaybackProgressAt[0] = now;
-                    }
-                } else {
-                    lastPlaybackPosition[0] = currentPosition;
-                    lastPlaybackProgressAt[0] = now;
-                }
+        player.setVideoFrameMetadataListener((presentationTimeUs, releaseTimeNs, format, mediaFormat) -> {
+            lastCallbackFrameAt.set(SystemClock.elapsedRealtime());
+            callbackFrameCount.incrementAndGet();
+        });
 
-                boolean stalled = player.getPlaybackState() == Player.STATE_READY
-                    && player.isPlaying()
-                    && now - lastPlaybackProgressAt[0] >= 20000L;
-                if (stalled) {
-                    playbackLog("WATCHDOG stalled position=" + currentPosition + " recoveryAttempted=" + recoveryAttempted[0]);
-                    if (!recoveryAttempted[0]) {
-                        recoveryAttempted[0] = true;
-                        lastPlaybackPosition[0] = player.getCurrentPosition();
-                        lastPlaybackProgressAt[0] = now;
-                        playbackLog("WATCHDOG recovery attempt starting");
-                        player.seekToDefaultPosition();
-                        player.prepare();
-                        player.play();
-                    } else {
-                        playbackLog("WATCHDOG recovery failed; releasing player");
-                        stopPlaybackWatchdog();
-                        player.pause();
-                        player.stop();
-                        player.clearMediaItems();
-                        if (activePlayerView != null) activePlayerView.setPlayer(null);
-                        activePlayerView = null;
-                        activePlayer = null;
-                        player.release();
-                        new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Playback stalled")
-                            .setMessage("Channel: " + title + "\\n\\nPlayback stopped advancing. Canadian IPTV tried one recovery attempt, but playback did not resume.")
-                            .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url))
-                            .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> {
-                                playerOpen = false;
-                                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-                                if (!providerServer.isEmpty() && !providerUser.isEmpty()) showProviderLiveTv();
-                                else showHome();
-                            })
-                            .show();
-                        return;
-                    }
-                }
-                if (playbackWatchdogHandler != null) playbackWatchdogHandler.postDelayed(this, 5000L);
+        player.addAnalyticsListener(new AnalyticsListener() {
+            @Override public void onVideoDecoderInitialized(EventTime eventTime, String decoderName,
+                    long initializedTimestampMs, long initializationDurationMs) {
+                videoDecoderName[0] = decoderName;
+                playbackLog("DECODER video init=" + decoderName + " took=" + initializationDurationMs + "ms mode=" + modeName);
             }
+
+            @Override public void onVideoDecoderReleased(EventTime eventTime, String decoderName) {
+                playbackLog("DECODER video released=" + decoderName + " mode=" + modeName);
+            }
+
+            @Override public void onVideoInputFormatChanged(EventTime eventTime, Format format,
+                    DecoderReuseEvaluation decoderReuseEvaluation) {
+                String reuse = decoderReuseEvaluation == null ? "none" : String.valueOf(decoderReuseEvaluation.result);
+                playbackLog("VIDEO inputFormat mime=" + format.sampleMimeType + " " + format.width + "x" + format.height
+                    + " fps=" + format.frameRate + " codecs=" + format.codecs + " reuse=" + reuse);
+            }
+
+            @Override public void onDroppedVideoFrames(EventTime eventTime, int droppedFrames, long elapsedMs) {
+                playbackLog("VIDEO dropped=" + droppedFrames + " elapsed=" + elapsedMs + "ms decoder=" + videoDecoderName[0]);
+            }
+
+            @Override public void onVideoCodecError(EventTime eventTime, Exception videoCodecError) {
+                playbackLog("VIDEO codecError decoder=" + videoDecoderName[0] + " error=" + videoCodecError.getMessage());
+            }
+
+            @Override public void onAudioDecoderInitialized(EventTime eventTime, String decoderName,
+                    long initializedTimestampMs, long initializationDurationMs) {
+                audioDecoderName[0] = decoderName;
+                playbackLog("DECODER audio init=" + decoderName + " took=" + initializationDurationMs + "ms");
+            }
+
+            @Override public void onAudioCodecError(EventTime eventTime, Exception audioCodecError) {
+                playbackLog("AUDIO codecError decoder=" + audioDecoderName[0] + " error=" + audioCodecError.getMessage());
+            }
+
+            @Override public void onSurfaceSizeChanged(EventTime eventTime, int width, int height) {
+                lastSurfaceSize[0] = width;
+                lastSurfaceSize[1] = height;
+                playbackLog("VIEW surfaceSize=" + width + "x" + height + " mode=" + modeName);
+            }
+        });
+
+        // Monitor rendered video frames (DecoderCounters + frame-release callbacks) rather
+        // than only player.getCurrentPosition(), which follows the audio clock and misses
+        // video-only freezes.
+        playbackWatchdogStarter = () -> {
+            stopPlaybackWatchdog();
+            if (activePlayer != player || !playerOpen) return;
+            long startNow = SystemClock.elapsedRealtime();
+            DecoderCounters initialCounters = player.getVideoDecoderCounters();
+            if (initialCounters != null) initialCounters.ensureUpdated();
+            final int[] lastRenderedBuffers = {initialCounters == null ? 0 : initialCounters.renderedOutputBufferCount};
+            final long[] lastCallbackCount = {callbackFrameCount.get()};
+            final long[] lastPosition = {player.getCurrentPosition()};
+            final long[] lastVideoProgressAt = {startNow};
+            final long[] lastAudioProgressAt = {startNow};
+            final int[] heartbeatRendered = {lastRenderedBuffers[0]};
+            final int[] heartbeatDropped = {initialCounters == null ? 0 : initialCounters.droppedBufferCount};
+            final long[] heartbeatPosition = {lastPosition[0]};
+            final int[] tickCount = {0};
+
+            playbackWatchdogHandler = new Handler(Looper.getMainLooper());
+            playbackWatchdogRunnable = new Runnable() {
+                @Override public void run() {
+                    if (activePlayer != player || !playerOpen || playerPausedByLifecycle) return;
+                    long now = SystemClock.elapsedRealtime();
+                    int state = player.getPlaybackState();
+                    boolean isPlaying = player.isPlaying();
+                    long pos = player.getCurrentPosition();
+                    DecoderCounters counters = player.getVideoDecoderCounters();
+                    if (counters != null) counters.ensureUpdated();
+                    int rendered = counters == null ? 0 : counters.renderedOutputBufferCount;
+                    int dropped = counters == null ? 0 : counters.droppedBufferCount;
+                    int maxConsecDropped = counters == null ? 0 : counters.maxConsecutiveDroppedBufferCount;
+                    int skipped = counters == null ? 0 : counters.skippedOutputBufferCount;
+                    int initCount = counters == null ? 0 : counters.decoderInitCount;
+                    int releaseCount = counters == null ? 0 : counters.decoderReleaseCount;
+                    long cbCount = callbackFrameCount.get();
+
+                    if (state == Player.STATE_READY && isPlaying) {
+                        if (rendered > lastRenderedBuffers[0] || cbCount > lastCallbackCount[0]) {
+                            lastRenderedBuffers[0] = rendered;
+                            lastCallbackCount[0] = cbCount;
+                            lastVideoProgressAt[0] = now;
+                        }
+                        if (pos > lastPosition[0]) {
+                            lastPosition[0] = pos;
+                            lastAudioProgressAt[0] = now;
+                        }
+                    } else {
+                        lastRenderedBuffers[0] = rendered;
+                        lastCallbackCount[0] = cbCount;
+                        lastPosition[0] = pos;
+                        lastVideoProgressAt[0] = now;
+                        lastAudioProgressAt[0] = now;
+                    }
+
+                    tickCount[0]++;
+                    if (state == Player.STATE_READY && isPlaying && tickCount[0] % HEARTBEAT_EVERY_TICKS == 0) {
+                        int dRendered = rendered - heartbeatRendered[0];
+                        int dDropped = dropped - heartbeatDropped[0];
+                        long dPos = pos - heartbeatPosition[0];
+                        heartbeatRendered[0] = rendered;
+                        heartbeatDropped[0] = dropped;
+                        heartbeatPosition[0] = pos;
+                        playbackLog("HEARTBEAT mode=" + modeName
+                            + " pos=" + pos + " (+" + dPos + "ms)"
+                            + " rendered=" + rendered + " (+" + dRendered + ")"
+                            + " dropped=" + dropped + " (+" + dDropped + ")"
+                            + " maxConsecDropped=" + maxConsecDropped
+                            + " skipped=" + skipped
+                            + " cbFrames=" + cbCount
+                            + " vDec=" + videoDecoderName[0]
+                            + " aDec=" + audioDecoderName[0]
+                            + " surface=" + lastSurfaceSize[0] + "x" + lastSurfaceSize[1]);
+                    }
+
+                    boolean hasVideo = hasSelectedVideoTrack(player);
+                    long videoIdleMs = now - lastVideoProgressAt[0];
+                    long timeoutMs = firstFrameRendered[0] ? VIDEO_STALL_TIMEOUT_MS : VIDEO_STARTUP_TIMEOUT_MS;
+                    boolean videoStalled = hasVideo
+                        && state == Player.STATE_READY
+                        && isPlaying
+                        && videoIdleMs >= timeoutMs;
+                    if (videoStalled) {
+                        boolean audioAdvancing = (now - lastAudioProgressAt[0]) < 10000L;
+                        long lastCbAt = lastCallbackFrameAt.get();
+                        String lastCbAge = lastCbAt == 0L ? "never" : (now - lastCbAt) + "ms";
+                        playbackLog("WATCHDOG VIDEO_STALL mode=" + modeName
+                            + " audioAdvancing=" + audioAdvancing
+                            + " videoIdle=" + videoIdleMs + "ms"
+                            + " pos=" + pos
+                            + " rendered=" + rendered
+                            + " dropped=" + dropped
+                            + " maxConsecDropped=" + maxConsecDropped
+                            + " skipped=" + skipped
+                            + " cbFrames=" + cbCount
+                            + " lastCbAge=" + lastCbAge
+                            + " decInit=" + initCount
+                            + " decRel=" + releaseCount
+                            + " videoSize=" + lastVideoSize[0] + "x" + lastVideoSize[1]
+                            + " surface=" + lastSurfaceSize[0] + "x" + lastSurfaceSize[1]
+                            + " vDec=" + videoDecoderName[0]
+                            + " aDec=" + audioDecoderName[0]);
+                        if (recoveryStage < 2) {
+                            int nextStage = recoveryStage + 1;
+                            Toast.makeText(MainActivity.this,
+                                nextStage == 1 ? "Video stalled — reconnecting…"
+                                    : "Video stalled — switching to compatibility mode…",
+                                Toast.LENGTH_SHORT).show();
+                            playDemo(title, url, nextStage);
+                            return;
+                        } else {
+                            releaseActivePlayer();
+                            String stallDetail = audioAdvancing
+                                ? "The video stopped rendering frames while audio kept playing."
+                                : "Playback stopped rendering video frames.";
+                            new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Video playback stalled")
+                                .setMessage("Channel: " + title + "\n\n" + stallDetail
+                                    + " Canadian IPTV tried reconnecting and compatibility mode (TextureView + software video decoding), but the picture did not return.")
+                                .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url, 0))
+                                .setNeutralButton("COMPAT MODE", (dialog, which) -> playDemo(title, url, 2))
+                                .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> exitPlayerToChannels())
+                                .show();
+                            return;
+                        }
+                    }
+                    if (playbackWatchdogHandler != null) {
+                        playbackWatchdogHandler.postDelayed(this, WATCHDOG_INTERVAL_MS);
+                    }
+                }
+            };
+            playbackWatchdogHandler.postDelayed(playbackWatchdogRunnable, WATCHDOG_INTERVAL_MS);
         };
-        playbackWatchdogHandler.postDelayed(playbackWatchdogRunnable, 5000L);
+        playbackWatchdogStarter.run();
 
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 String stateName = state == Player.STATE_IDLE ? "IDLE" : state == Player.STATE_BUFFERING ? "BUFFERING" : state == Player.STATE_READY ? "READY" : state == Player.STATE_ENDED ? "ENDED" : "UNKNOWN";
-                playbackLog("PLAYER state=" + stateName + " position=" + player.getCurrentPosition() + " isPlaying=" + player.isPlaying());
+                playbackLog("PLAYER state=" + stateName + " position=" + player.getCurrentPosition() + " isPlaying=" + player.isPlaying() + " mode=" + modeName);
             }
 
             @Override public void onIsPlayingChanged(boolean isPlaying) {
                 playbackLog("PLAYER isPlaying=" + isPlaying + " state=" + player.getPlaybackState() + " position=" + player.getCurrentPosition());
             }
 
-            @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) {
-                playbackLog("PLAYER tracksChanged groups=" + tracks.getGroups().size());
+            @Override public void onTracksChanged(Tracks tracks) {
+                playbackLog("PLAYER tracksChanged groups=" + tracks.getGroups().size() + " selected=" + describeSelectedTracks(tracks));
             }
 
-            @Override public void onVideoSizeChanged(androidx.media3.common.VideoSize videoSize) {
+            @Override public void onVideoSizeChanged(VideoSize videoSize) {
+                lastVideoSize[0] = videoSize.width;
+                lastVideoSize[1] = videoSize.height;
                 playbackLog("VIDEO size=" + videoSize.width + "x" + videoSize.height + " pixelRatio=" + videoSize.pixelWidthHeightRatio);
             }
 
             @Override public void onRenderedFirstFrame() {
-                playbackLog("VIDEO firstFrameRendered position=" + player.getCurrentPosition());
+                firstFrameRendered[0] = true;
+                playbackLog("VIDEO firstFrameRendered position=" + player.getCurrentPosition() + " mode=" + modeName + " vDec=" + videoDecoderName[0]);
             }
 
             @Override public void onPlayerError(PlaybackException error) {
-                playbackLog("PLAYER error code=" + error.getErrorCodeName() + " message=" + error.getMessage());
-                stopPlaybackWatchdog();
+                playbackLog("PLAYER error code=" + error.getErrorCodeName() + " message=" + error.getMessage() + " mode=" + modeName);
                 // A renderer error can leave the audio renderer running. Tear down
                 // this failed player before showing the dialog so audio cannot
                 // continue behind the error screen.
                 if (activePlayer != player) return;
-                player.pause();
-                player.stop();
-                player.clearMediaItems();
-                if (activePlayerView != null) activePlayerView.setPlayer(null);
-                activePlayerView = null;
-                activePlayer = null;
-                player.release();
+                releaseActivePlayer();
 
                 String detail = error.getMessage();
                 if (detail == null || detail.trim().isEmpty()) detail = "No additional decoder or network details were provided.";
                 String message = "Channel: " + title
-                    + "\\nError: " + error.getErrorCodeName()
-                    + "\\n\\n" + detail
-                    + "\\n\\nThis can happen when a stream is damaged, offline, geo-restricted, or uses a video profile the TV cannot decode. Decoder fallback is enabled.";
-                new AlertDialog.Builder(MainActivity.this)
+                    + "\nError: " + error.getErrorCodeName()
+                    + "\nMode: " + modeName
+                    + "\n\n" + detail
+                    + "\n\nThis can happen when a stream is damaged, offline, geo-restricted, or uses a video profile the TV cannot decode.";
+                AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
                     .setTitle("Playback issue")
                     .setMessage(message)
-                    .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url))
-                    .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> {
-                        playerOpen = false;
-                        if (activePlayerView != null) activePlayerView.setPlayer(null);
-                        if (activePlayer != null) {
-                            activePlayer.release();
-                            activePlayer = null;
-                        }
-                        activePlayerView = null;
-                        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-                        if (!providerServer.isEmpty() && !providerUser.isEmpty()) showProviderLiveTv();
-                        else showHome();
-                    })
-                    .show();
+                    .setPositiveButton("RETRY", (dialog, which) -> playDemo(title, url, 0))
+                    .setNegativeButton("BACK TO CHANNELS", (dialog, which) -> exitPlayerToChannels());
+                if (!compatMode) {
+                    builder.setNeutralButton("COMPAT MODE", (dialog, which) -> playDemo(title, url, 2));
+                }
+                builder.show();
             }
         });
 
@@ -1877,17 +2147,7 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         playbackLog("NAV onBackPressed playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
         if (playerOpen) {
-            stopPlaybackWatchdog();
-            playerOpen = false;
-            if (activePlayerView != null) activePlayerView.setPlayer(null);
-            if (activePlayer != null) {
-                activePlayer.release();
-                activePlayer = null;
-            }
-            activePlayerView = null;
-            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-            if (!providerServer.isEmpty() && !providerUser.isEmpty()) showProviderLiveTv();
-            else showHome();
+            exitPlayerToChannels();
             return;
         }
         if (activeRoot != null && navigationRail != null) {
@@ -1902,11 +2162,8 @@ public class MainActivity extends Activity {
             .setMessage("Close the app and stop playback?")
             .setNegativeButton("CANCEL", null)
             .setPositiveButton("EXIT", (dialog, which) -> {
-                stopPlaybackWatchdog();
                 playerOpen = false;
-                if (activePlayerView != null) activePlayerView.setPlayer(null);
-                if (activePlayer != null) { activePlayer.release(); activePlayer = null; }
-                activePlayerView = null;
+                releaseActivePlayer();
                 finish();
             }).show();
     }
