@@ -2076,40 +2076,219 @@ public class MainActivity extends Activity {
             String url = favouriteUrls.get(name);
             if (url != null && !url.isEmpty()) items.add(new String[]{name, "Saved favourite", url});
         }
-        showCatalog("FAVOURITES", "Your favourites",
-            items.isEmpty() ? "Nothing saved yet. Use the star beside a channel or title to save it." : "Your saved channels and videos.",
+        showCatalog("FAVOURITES", "My List",
+            items.isEmpty() ? "Nothing saved yet. Long-press OK on any channel to add it to My List." : items.size() + " saved channels and videos",
             items.toArray(new String[0][]));
     }
 
-    private void showCatalog(String section, String heading, String subtitle, String[][] items) {
+    private void showCatalog(String section, String heading, String subtitle, String[][] initialItems) {
         LinearLayout root = createRoot(section);
-        LinearLayout page = pageContent(root);
-        addPageHeader(page, section, heading, subtitle);
+        LinearLayout contentPane = new LinearLayout(this);
+        contentPane.setOrientation(LinearLayout.VERTICAL);
+        contentPane.setBackgroundColor(BG);
+        root.addView(contentPane, new LinearLayout.LayoutParams(0, -1, 1f));
+
+        final ArrayList<String[]> listItems = new ArrayList<>();
+        java.util.Collections.addAll(listItems, initialItems);
+        listItems.sort((a, b) -> compareForSort(a[0], b[0]));
+
+        // Compact Top Banner matching the Live TV / TV Guide header
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setBackgroundColor(PANEL);
+        banner.setPadding(dp(18), dp(14), dp(18), dp(14));
+        contentPane.addView(banner, params(-1, 86));
+
+        LinearLayout bannerText = new LinearLayout(this);
+        bannerText.setOrientation(LinearLayout.VERTICAL);
+        banner.addView(bannerText, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        bannerText.addView(titleRow, params(-1, -2));
+
+        TextView titleView = text(heading, 20, WHITE, true);
+        titleRow.addView(titleView);
         if (!"FAVOURITES".equals(section)) {
-            TextView badge = text("DEMO CONTENT", 11, RED, true);
-            badge.setLetterSpacing(0.12f);
-            LinearLayout.LayoutParams badgeParams = params(-1, -2);
-            badgeParams.topMargin = dp(16);
-            page.addView(badge, badgeParams);
+            TextView badge = text("DEMO", 10, RED, true);
+            badge.setPadding(dp(10), dp(2), dp(8), dp(2));
+            titleRow.addView(badge);
         }
-        LinearLayout rows = new LinearLayout(this);
-        rows.setOrientation(LinearLayout.VERTICAL);
-        page.addView(rows, params(-1, -2));
-        Runnable render = () -> {
-            java.util.Arrays.sort(items, (a, b) -> compareForSort(a[0], b[0]));
-            rows.removeAllViews();
-            if (items.length == 0) {
-                TextView empty = text("No favourites yet.", 18, MUTED, true);
-                LinearLayout.LayoutParams ep = params(-1, -2);
-                ep.topMargin = dp(18);
-                rows.addView(empty, ep);
+
+        TextView subView = text(subtitle, 12, MUTED, false);
+        subView.setSingleLine(true);
+        subView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams sp = params(-1, -2);
+        sp.topMargin = dp(4);
+        bannerText.addView(subView, sp);
+
+        TextView sortChip = text(isSortDescending() ? "↕  Z-A" : "↕  A-Z", 12, WHITE, true);
+        sortChip.setPadding(dp(12), dp(6), dp(12), dp(6));
+        sortChip.setFocusable(true);
+        sortChip.setClickable(true);
+        sortChip.setBackground(round(PANEL_LIGHT, 6));
+        sortChip.setOnFocusChangeListener((v, f) -> {
+            GradientDrawable bg = round(f ? RED : PANEL_LIGHT, 6);
+            if (f) bg.setStroke(dp(1), WHITE);
+            sortChip.setBackground(bg);
+        });
+        banner.addView(sortChip, params(-2, -2));
+
+        View bannerDiv = new View(this);
+        bannerDiv.setBackgroundColor(DIVIDER);
+        contentPane.addView(bannerDiv, params(-1, 1));
+
+        // Column Header Bar
+        LinearLayout colHeader = new LinearLayout(this);
+        colHeader.setOrientation(LinearLayout.HORIZONTAL);
+        colHeader.setGravity(Gravity.CENTER_VERTICAL);
+        colHeader.setBackgroundColor(RAIL_BG);
+        colHeader.setPadding(dp(16), dp(6), dp(16), dp(6));
+        contentPane.addView(colHeader, params(-1, 30));
+        colHeader.addView(text("CHANNEL / TITLE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 1.3f));
+        colHeader.addView(text("SOURCE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 0.7f));
+
+        View headerDiv = new View(this);
+        headerDiv.setBackgroundColor(DIVIDER);
+        contentPane.addView(headerDiv, params(-1, 1));
+
+        if (listItems.isEmpty()) {
+            TextView empty = text("Nothing saved yet. Long-press OK on any channel to add it to My List.", 14, MUTED, false);
+            empty.setPadding(dp(18), dp(20), dp(18), dp(20));
+            contentPane.addView(empty, params(-1, -2));
+            setContentView(root);
+            focusFirst(root);
+            return;
+        }
+
+        ListView listView = new ListView(this);
+        listView.setDivider(new ColorDrawable(DIVIDER));
+        listView.setDividerHeight(1);
+        listView.setItemsCanFocus(false);
+        listView.setSelector(new ColorDrawable(RED_DARK));
+        listView.setDrawSelectorOnTop(false);
+        contentPane.addView(listView, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        final BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return listItems.size(); }
+            @Override public Object getItem(int position) { return listItems.get(position); }
+            @Override public long getItemId(int position) { return position; }
+
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                EpgChannelRowHolder holder;
+                if (convertView == null) {
+                    LinearLayout row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(16), dp(6), dp(16), dp(6));
+                    row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(54)));
+
+                    holder = new EpgChannelRowHolder();
+                    LinearLayout titleCol = new LinearLayout(MainActivity.this);
+                    titleCol.setOrientation(LinearLayout.HORIZONTAL);
+                    titleCol.setGravity(Gravity.CENTER_VERTICAL);
+                    row.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1.3f));
+
+                    holder.logo = text("", 12, WHITE, true);
+                    holder.logo.setGravity(Gravity.CENTER);
+                    LinearLayout.LayoutParams lp = params(38, 38);
+                    lp.rightMargin = dp(10);
+                    titleCol.addView(holder.logo, lp);
+
+                    holder.name = text("", 14, WHITE, true);
+                    holder.name.setSingleLine(true);
+                    holder.name.setEllipsize(TextUtils.TruncateAt.END);
+                    LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0, -2, 1f);
+                    np.rightMargin = dp(10);
+                    titleCol.addView(holder.name, np);
+
+                    holder.now = text("", 12, MUTED, false);
+                    holder.now.setSingleLine(true);
+                    holder.now.setEllipsize(TextUtils.TruncateAt.END);
+                    row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, 0.7f));
+
+                    row.setTag(holder);
+                    convertView = row;
+                } else {
+                    holder = (EpgChannelRowHolder) convertView.getTag();
+                }
+
+                String[] item = listItems.get(position);
+                String name = item[0];
+                boolean isPlaying = name.equals(lastPlayedChannelName);
+                boolean isFav = favourites.contains(name);
+                String prefix = isPlaying ? "▶ " : "";
+                String suffix = isFav ? "  ★" : "";
+                holder.name.setText(prefix + name + suffix);
+                holder.name.setTextColor(isPlaying ? RED : WHITE);
+                holder.now.setText(item[1]);
+                loadChannelLogo(holder.logo, name, item.length > 3 ? item[3] : "", 38);
+                return convertView;
             }
-            for (String[] item : items) addMediaRow(rows, item[0], item[1], item[2]);
         };
-        addSortControl(page, render);
-        render.run();
+        listView.setAdapter(adapter);
+
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < listItems.size()) {
+                String[] item = listItems.get(position);
+                playDemo(item[0], item[2]);
+            }
+        });
+
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= listItems.size()) return false;
+            String[] item = listItems.get(position);
+            String name = item[0];
+            String url = item[2];
+            boolean isFav = favourites.contains(name);
+            String[] options = new String[]{
+                "▶  Play " + name,
+                isFav ? "☆  Remove from My List" : "★  Add to My List"
+            };
+            new AlertDialog.Builder(MainActivity.this)
+                .setTitle(name)
+                .setItems(options, (dialog, which) -> {
+                    if (which == 0) {
+                        playDemo(name, url);
+                    } else if (which == 1) {
+                        if (isFav) {
+                            favourites.remove(name);
+                            favouriteUrls.remove(name);
+                            if ("FAVOURITES".equals(section)) listItems.remove(position);
+                        } else {
+                            favourites.add(name);
+                            favouriteUrls.put(name, url);
+                        }
+                        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                            .putStringSet("favourites", new LinkedHashSet<>(favourites))
+                            .putString("url_" + name, favourites.contains(name) ? url : "")
+                            .apply();
+                        if ("FAVOURITES".equals(section)) {
+                            subView.setText(listItems.isEmpty()
+                                ? "Nothing saved yet. Long-press OK on any channel to add it to My List."
+                                : listItems.size() + " saved channels and videos");
+                        }
+                        adapter.notifyDataSetChanged();
+                    }
+                })
+                .setNegativeButton("CLOSE", null)
+                .show();
+            return true;
+        });
+
+        sortChip.setOnClickListener(v -> {
+            boolean descending = !isSortDescending();
+            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                .putBoolean("sort_descending", descending).apply();
+            sortChip.setText(descending ? "↕  Z-A" : "↕  A-Z");
+            listItems.sort((a, b) -> compareForSort(a[0], b[0]));
+            adapter.notifyDataSetChanged();
+        });
+
         setContentView(root);
-        focusFirst(root);
+        listView.requestFocus();
     }
 
     private void addMediaRow(LinearLayout page, String name, String detail, String url) {
