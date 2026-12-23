@@ -1253,67 +1253,148 @@ public class MainActivity extends Activity {
     private void showHome() {
         boolean providerConnected = !providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty();
         LinearLayout root = createRoot("HOME");
-        LinearLayout page = pageContent(root);
-        addPageHeader(page, "HOME", "Welcome to Canadian IPTV",
-            providerConnected ? "Your IPTV provider and free Canadian channels are ready." : "Free Canadian channels, plus movies and series.");
-        LinearLayout stats = new LinearLayout(this);
-        stats.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams sp = params(-1, 92);
-        sp.topMargin = dp(18);
-        page.addView(stats, sp);
-        addStat(stats, "PLAYLISTS", providerConnected ? "2" : "1",
-            providerConnected ? "Provider + free Canadian" : "Free Canadian playlist");
-        addStat(stats, "CHANNELS", providerConnected ? "IPTV" : "CAN",
-            providerConnected ? "Provider catalogue" : "Canadian channels");
-        addStat(stats, "CONNECTION", providerConnected ? "CONNECTED" : "DEMO",
-            providerConnected ? "Provider account saved" : "No provider login");
+        LinearLayout contentPane = new LinearLayout(this);
+        contentPane.setOrientation(LinearLayout.VERTICAL);
+        contentPane.setBackgroundColor(BG);
+        root.addView(contentPane, new LinearLayout.LayoutParams(0, -1, 1f));
 
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setGravity(Gravity.CENTER_VERTICAL);
-        hero.setPadding(dp(22), dp(16), dp(22), dp(16));
-        hero.setBackground(round(PANEL, 18));
-        LinearLayout.LayoutParams hp = params(-1, -2);
-        hp.topMargin = dp(16);
-        page.addView(hero, hp);
-        TextView eyebrow = text(providerConnected ? "YOUR IPTV PROVIDER" : "FREE CANADIAN TV", 11, RED, true);
-        eyebrow.setLetterSpacing(0.14f);
-        hero.addView(eyebrow);
-        TextView title = text(providerConnected ? "Your provider channels" : "Your Canadian channels", 24, WHITE, true);
-        LinearLayout.LayoutParams tp = params(-1, -2);
-        tp.topMargin = dp(6);
-        hero.addView(title, tp);
-        TextView body = text(providerConnected
-            ? "Your provider login is saved on this TV. Open Live TV, Movies, Series or the TV Guide to browse your subscription."
-            : "Browse free Canadian streams from a community-maintained playlist. Demo streams remain available for playback testing.", 14, MUTED, false);
-        LinearLayout.LayoutParams bp = params(-1, -2);
-        bp.topMargin = dp(5);
-        hero.addView(body, bp);
-        TextView live = actionCard(providerConnected ? "▶   OPEN PROVIDER LIVE TV" : "▶   OPEN CANADIAN LIVE TV", true);
-        LinearLayout.LayoutParams lp = params(280, 44);
-        lp.topMargin = dp(12);
-        hero.addView(live, lp);
-        live.setOnClickListener(v -> { if (providerConnected) showProviderLiveTv(); else showLiveTv(); });
-        TextView provider = actionCard(providerConnected ? "▣   MANAGE PROVIDER LOGIN" : "▣   CONNECT YOUR IPTV PROVIDER", true);
-        LinearLayout.LayoutParams providerParams = params(300, 44);
-        providerParams.topMargin = dp(14);
-        page.addView(provider, providerParams);
-        provider.setOnClickListener(v -> showProviderLogin());
+        // Top Banner matching Live TV / TV Guide / My List
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setBackgroundColor(PANEL);
+        banner.setPadding(dp(18), dp(14), dp(18), dp(14));
+        contentPane.addView(banner, params(-1, 86));
+
+        LinearLayout bannerText = new LinearLayout(this);
+        bannerText.setOrientation(LinearLayout.VERTICAL);
+        banner.addView(bannerText, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        bannerText.addView(titleRow, params(-1, -2));
+
+        titleRow.addView(text("Home", 20, WHITE, true));
+        TextView badge = text(providerConnected ? "CONNECTED" : "FREE TV", 10, providerConnected ? RED : MUTED, true);
+        badge.setPadding(dp(10), dp(2), dp(8), dp(2));
+        titleRow.addView(badge);
+
+        TextView subView = text(providerConnected
+            ? "Your IPTV provider and free Canadian channels are ready."
+            : "Free Canadian streams, plus provider login for Live TV, Movies and TV Shows.", 12, MUTED, false);
+        subView.setSingleLine(true);
+        subView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams sp = params(-1, -2);
+        sp.topMargin = dp(4);
+        bannerText.addView(subView, sp);
+
+        String nowClock = new java.text.SimpleDateFormat("EEE, MMM d • h:mm a", java.util.Locale.getDefault())
+            .format(new java.util.Date());
+        banner.addView(text(nowClock, 12, WHITE, true), params(-2, -2));
+
+        View bannerDiv = new View(this);
+        bannerDiv.setBackgroundColor(DIVIDER);
+        contentPane.addView(bannerDiv, params(-1, 1));
+
+        // Compact Stats Strip
+        LinearLayout statsStrip = new LinearLayout(this);
+        statsStrip.setOrientation(LinearLayout.HORIZONTAL);
+        statsStrip.setGravity(Gravity.CENTER_VERTICAL);
+        statsStrip.setBackgroundColor(RAIL_BG);
+        statsStrip.setPadding(dp(18), dp(8), dp(18), dp(8));
+        contentPane.addView(statsStrip, params(-1, -2));
+
+        statsStrip.addView(text("SOURCES: " + (providerConnected ? "2" : "1"), 11, WHITE, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        statsStrip.addView(text("MY LIST: " + favourites.size() + " saved", 11, WHITE, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        statsStrip.addView(text("PROVIDER: " + (providerConnected ? "Active" : "Not connected"), 11, providerConnected ? RED : MUTED, true), new LinearLayout.LayoutParams(0, -2, 1f));
+
+        View statsDiv = new View(this);
+        statsDiv.setBackgroundColor(DIVIDER);
+        contentPane.addView(statsDiv, params(-1, 1));
+
+        // Quick Actions ListView
+        final ArrayList<String[]> actions = new ArrayList<>();
+        final ArrayList<Runnable> runners = new ArrayList<>();
+
+        actions.add(new String[]{"▣   Live TV", providerConnected ? "Browse provider channels & EPG" : "Browse free Canadian channels"});
+        runners.add(this::openLiveTvTab);
+
+        actions.add(new String[]{"▦   TV Guide", "See what's playing now and up next"});
+        runners.add(this::showTvGuide);
+
         if (providerConnected) {
-            TextView free = actionCard("▶   OPEN FREE CANADIAN TV", false);
-            LinearLayout.LayoutParams freeParams = params(280, 42);
-            freeParams.topMargin = dp(8);
-            page.addView(free, freeParams);
-            free.setOnClickListener(v -> showLiveTv());
+            actions.add(new String[]{"▤   Movies", "Browse your provider's movie library"});
+            runners.add(this::showMovies);
+            actions.add(new String[]{"▥   TV Shows", "Browse series & episodes"});
+            runners.add(this::showSeries);
         }
-        TextView note = text(providerConnected
-            ? "Two sources available: your provider account and the free Canadian playlist."
-            : "Free streams can change, go offline or be restricted by location.", 12, MUTED, false);
-        LinearLayout.LayoutParams np = params(-1, -2);
-        np.topMargin = dp(12);
-        page.addView(note, np);
+
+        actions.add(new String[]{"★   My List", favourites.size() + " saved channels and videos"});
+        runners.add(this::showFavourites);
+
+        if (providerConnected) {
+            actions.add(new String[]{"▶   Free Canadian TV", "Community-maintained free Canadian streams"});
+            runners.add(this::showLiveTv);
+        }
+
+        actions.add(new String[]{"⇄   Provider Login", providerConnected ? "Manage your provider server & account" : "Connect your Xtream Codes IPTV provider"});
+        runners.add(this::showProviderLogin);
+
+        actions.add(new String[]{"⚙   Settings", "Catalogue refresh interval & manual sync"});
+        runners.add(this::showSettings);
+
+        ListView listView = new ListView(this);
+        listView.setDivider(new ColorDrawable(DIVIDER));
+        listView.setDividerHeight(1);
+        listView.setItemsCanFocus(false);
+        listView.setSelector(new ColorDrawable(RED_DARK));
+        listView.setDrawSelectorOnTop(false);
+        contentPane.addView(listView, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        listView.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return actions.size(); }
+            @Override public Object getItem(int position) { return actions.get(position); }
+            @Override public long getItemId(int position) { return position; }
+
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                EpgChannelRowHolder holder;
+                if (convertView == null) {
+                    LinearLayout row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(18), dp(6), dp(18), dp(6));
+                    row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(54)));
+
+                    holder = new EpgChannelRowHolder();
+                    holder.name = text("", 14, WHITE, true);
+                    holder.name.setSingleLine(true);
+                    holder.name.setEllipsize(TextUtils.TruncateAt.END);
+                    row.addView(holder.name, new LinearLayout.LayoutParams(0, -2, 0.9f));
+
+                    holder.now = text("", 12, MUTED, false);
+                    holder.now.setSingleLine(true);
+                    holder.now.setEllipsize(TextUtils.TruncateAt.END);
+                    row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, 1.1f));
+
+                    row.setTag(holder);
+                    convertView = row;
+                } else {
+                    holder = (EpgChannelRowHolder) convertView.getTag();
+                }
+                String[] item = actions.get(position);
+                holder.name.setText(item[0]);
+                holder.now.setText(item[1]);
+                return convertView;
+            }
+        });
+
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < runners.size()) runners.get(position).run();
+        });
+
         setContentView(root);
-        focusFirst(root);
+        listView.requestFocus();
     }
 
     private LinearLayout createRoot(String selected) {
@@ -1329,17 +1410,15 @@ public class MainActivity extends Activity {
         rail.setBackgroundColor(RAIL_BG);
         root.addView(rail, new LinearLayout.LayoutParams(dp(175), -1));
 
-        LinearLayout brandRow = new LinearLayout(this);
-        brandRow.setOrientation(LinearLayout.HORIZONTAL);
-        brandRow.setGravity(Gravity.CENTER_VERTICAL);
-        brandRow.setPadding(dp(8), dp(2), dp(8), dp(2));
-        TextView brand = text("CANADIAN", 18, WHITE, true);
-        brand.setLetterSpacing(0.04f);
-        TextView brandAccent = text(" IPTV", 18, RED, true);
-        brandAccent.setLetterSpacing(0.04f);
-        brandRow.addView(brand);
-        brandRow.addView(brandAccent);
-        rail.addView(brandRow);
+        android.text.SpannableString brandText = new android.text.SpannableString("CANADIAN IPTV");
+        brandText.setSpan(new android.text.style.ForegroundColorSpan(WHITE), 0, 9, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        brandText.setSpan(new android.text.style.ForegroundColorSpan(RED), 9, brandText.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView brand = text("", 14, WHITE, true);
+        brand.setText(brandText);
+        brand.setSingleLine(true);
+        brand.setLetterSpacing(0.03f);
+        brand.setPadding(dp(12), dp(2), dp(8), dp(2));
+        rail.addView(brand, params(-1, -2));
 
         View divider = new View(this);
         divider.setBackgroundColor(DIVIDER);
