@@ -4069,14 +4069,115 @@ public class MainActivity extends Activity {
     }
 
     private void confirmExitApp() {
-        new AlertDialog.Builder(this).setTitle("Exit Canadian IPTV?")
-            .setMessage("Close the app and stop playback?")
-            .setNegativeButton("CANCEL", null)
-            .setPositiveButton("EXIT", (dialog, which) -> {
-                playerOpen = false;
-                releaseActivePlayer();
-                finish();
-            }).show();
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(1), dp(1), dp(1), dp(1));
+        GradientDrawable cardBg = round(RAIL_BG, 14);
+        cardBg.setStroke(dp(1), DIVIDER);
+        card.setBackground(cardBg);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(14), dp(20), dp(14));
+        GradientDrawable headerBg = new GradientDrawable();
+        headerBg.setColor(PANEL);
+        float r = dp(13);
+        headerBg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        header.setBackground(headerBg);
+        card.addView(header, params(-1, -2));
+
+        TextView iconBadge = text("⏻", 14, RED, true);
+        iconBadge.setGravity(Gravity.CENTER);
+        GradientDrawable iconBg = round(RED_DARK, 8);
+        iconBg.setStroke(dp(1), RED);
+        iconBadge.setBackground(iconBg);
+        LinearLayout.LayoutParams iconParams = params(32, 32);
+        iconParams.rightMargin = dp(12);
+        header.addView(iconBadge, iconParams);
+
+        LinearLayout headerText = new LinearLayout(this);
+        headerText.setOrientation(LinearLayout.VERTICAL);
+        header.addView(headerText, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        headerText.addView(text("Exit Canadian IPTV?", 17, WHITE, true));
+
+        android.text.SpannableString brandTag = new android.text.SpannableString("CANADIAN IPTV");
+        brandTag.setSpan(new android.text.style.ForegroundColorSpan(MUTED), 0, 9, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        brandTag.setSpan(new android.text.style.ForegroundColorSpan(RED), 9, brandTag.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView brandView = text("", 10, MUTED, true);
+        brandView.setText(brandTag);
+        brandView.setLetterSpacing(0.05f);
+        LinearLayout.LayoutParams brandParams = params(-1, -2);
+        brandParams.topMargin = dp(2);
+        headerText.addView(brandView, brandParams);
+
+        View headerDivider = new View(this);
+        headerDivider.setBackgroundColor(DIVIDER);
+        card.addView(headerDivider, params(-1, 1));
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(16), dp(20), dp(18));
+        card.addView(body, params(-1, -2));
+
+        TextView messageView = text("Close the app and stop playback?", 14, WHITE, false);
+        body.addView(messageView, params(-1, -2));
+
+        TextView hintView = text("Press Cancel or Back to keep watching.", 12, MUTED, false);
+        LinearLayout.LayoutParams hintParams = params(-1, -2);
+        hintParams.topMargin = dp(6);
+        body.addView(hintView, hintParams);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        LinearLayout.LayoutParams actionsParams = params(-1, -2);
+        actionsParams.topMargin = dp(18);
+        body.addView(actions, actionsParams);
+
+        int cancelId = View.generateViewId();
+        int exitId = View.generateViewId();
+
+        TextView cancelBtn = overlayPill("CANCEL", PANEL_LIGHT, DIVIDER, 0);
+        cancelBtn.setId(cancelId);
+        cancelBtn.setNextFocusRightId(exitId);
+        cancelBtn.setMinWidth(dp(108));
+        cancelBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        cancelBtn.setTextSize(13);
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams cancelParams = params(-2, -2);
+        cancelParams.rightMargin = dp(10);
+        actions.addView(cancelBtn, cancelParams);
+
+        TextView exitBtn = overlayPill("⏻   EXIT", RED_DARK, RED, 0);
+        exitBtn.setId(exitId);
+        exitBtn.setNextFocusLeftId(cancelId);
+        exitBtn.setMinWidth(dp(108));
+        exitBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        exitBtn.setTextSize(13);
+        exitBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            playerOpen = false;
+            releaseActivePlayer();
+            finish();
+        });
+        actions.addView(exitBtn, params(-2, -2));
+
+        dialog.setContentView(card);
+        if (dialog.getWindow() != null) {
+            int maxWidth = Math.min(dp(440), getResources().getDisplayMetrics().widthPixels - dp(32));
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dialog.getWindow().setDimAmount(0.75f);
+        }
+        dialog.setOnShowListener(d -> cancelBtn.requestFocus());
+        dialog.show();
     }
 
     private void setNavigationRailHidden(boolean hidden) {
