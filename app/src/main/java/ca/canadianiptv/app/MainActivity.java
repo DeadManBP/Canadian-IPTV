@@ -2630,74 +2630,82 @@ public class MainActivity extends Activity {
                     }
                 });
 
-                channelList.setOnItemLongClickListener((parent, view, position, id) -> {
-                    if (position < 0 || position >= filtered.size()) return false;
+                attachTvListLongPressAndLeftNav(channelList, () -> {
+                    int catIdx = 0;
+                    for (int i = 0; i < categoryEntries.size(); i++) {
+                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                            catIdx = i;
+                            break;
+                        }
+                    }
+                    final int targetCatIdx = catIdx;
+                    categoryList.setSelectionFromTop(targetCatIdx, dp(140));
+                    categoryList.requestFocus();
+                }, position -> {
+                    if (position < 0 || position >= filtered.size()) return;
                     String[] ch = filtered.get(position);
                     String chName = ch[0];
                     String chUrl = ch[2];
+                    String chLogo = ch[3];
                     String streamId = ch[5];
                     String rawCat = ch.length > 6 ? ch[6] : "";
+                    String srcName = ch.length > 7 ? ch[7] : "";
                     boolean isFav = favourites.contains(chName);
                     int verCount = findOtherChannelVersions(chName, chUrl).size();
-                    ArrayList<String> optList = new ArrayList<>();
-                    optList.add("▶  Play " + chName);
-                    optList.add("⇄  Other Versions (" + verCount + ")");
-                    optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
-                    if (!streamId.isEmpty()) optList.add("ⓘ  Programme & Catch-up Details");
-                    if (!rawCat.isEmpty()) optList.add("✕  Hide Group: " + ch[1]);
 
-                    ThemeDialogs.showMenu(MainActivity.this, "▣", chName, optList.toArray(new String[0]), -1, which -> {
-                        if (which == 0) {
-                            providerLastChannelIndex = position;
-                            playDemo(chName, chUrl);
-                        } else if (which == 1) {
-                            showChannelVersionsDialog(chName, chUrl);
-                        } else if (which == 2) {
-                            if (isFav) {
-                                favourites.remove(chName);
-                                favouriteUrls.remove(chName);
-                            } else {
-                                favourites.add(chName);
-                                favouriteUrls.put(chName, chUrl);
-                            }
-                            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                                .putStringSet("favourites", new LinkedHashSet<>(favourites))
-                                .putString("url_" + chName, favourites.contains(chName) ? chUrl : "")
-                                .apply();
-                            if (FAV_CAT.equals(selectedCategory[0])) applyFilter.accept(true, false);
-                            else channelAdapter.notifyDataSetChanged();
-                        } else if (!streamId.isEmpty() && which == 3) {
-                            loadProgrammeDetails(chName, streamId);
+                    ArrayList<String> optList = new ArrayList<>();
+                    ArrayList<Runnable> optActions = new ArrayList<>();
+
+                    optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
+                    optActions.add(() -> {
+                        setChannelFavourite(chName, chUrl, chLogo, streamId, srcName, !isFav);
+                        if (FAV_CAT.equals(selectedCategory[0])) {
+                            applyFilter.accept(true, false);
                         } else {
+                            if (!categoryEntries.isEmpty() && FAV_CAT.equals(categoryEntries.get(0)[0])) {
+                                int fv = 0;
+                                for (String[] c : channels) if (favourites.contains(c[0])) fv++;
+                                categoryEntries.get(0)[3] = String.valueOf(fv);
+                            }
+                            channelAdapter.notifyDataSetChanged();
+                            categoryAdapter.notifyDataSetChanged();
+                        }
+                        Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                    });
+
+                    optList.add("▶  Play " + chName);
+                    optActions.add(() -> {
+                        providerLastChannelIndex = position;
+                        playDemo(chName, chUrl);
+                    });
+
+                    optList.add("⇄  Other Versions (" + verCount + ")");
+                    optActions.add(() -> showChannelVersionsDialog(chName, chUrl));
+
+                    if (!streamId.isEmpty()) {
+                        optList.add("ⓘ  Programme & Catch-up Details");
+                        optActions.add(() -> loadProgrammeDetails(chName, streamId));
+                    }
+
+                    if (!rawCat.isEmpty()) {
+                        optList.add("✕  Hide Group: " + ch[1]);
+                        optActions.add(() -> {
                             Set<String> hidden = PlaylistStore.loadHiddenGroups(prefs);
                             hidden.add(rawCat);
                             PlaylistStore.saveHiddenGroups(prefs, hidden);
                             showProviderChannelsWorkspace(selectedSection);
-                        }
-                    }, "CLOSE");
-                    return true;
+                        });
+                    }
+
+                    ThemeDialogs.showMenu(MainActivity.this, "GUIDE".equals(selectedSection) ? "▦" : "▣",
+                        chName, optList.toArray(new String[0]), -1,
+                        which -> optActions.get(which).run(), "CLOSE");
                 });
 
-                // Smooth D-pad navigation between Category Sidebar and Channel List
+                // Smooth D-pad navigation from Category Sidebar to Channel List
                 categoryList.setOnKeyListener((v, keyCode, event) -> {
                     if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && !filtered.isEmpty()) {
                         channelList.requestFocus();
-                        return true;
-                    }
-                    return false;
-                });
-                channelList.setOnKeyListener((v, keyCode, event) -> {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                        int catIdx = 0;
-                        for (int i = 0; i < categoryEntries.size(); i++) {
-                            if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
-                                catIdx = i;
-                                break;
-                            }
-                        }
-                        final int targetCatIdx = catIdx;
-                        categoryList.setSelectionFromTop(targetCatIdx, dp(140));
-                        categoryList.requestFocus();
                         return true;
                     }
                     return false;
@@ -3423,18 +3431,10 @@ public class MainActivity extends Activity {
             holder.fav.setText(favourites.contains(name) ? "★" : "☆");
             holder.fav.setContentDescription("Add " + name + " to favourites");
             holder.fav.setOnClickListener(v -> {
-                if (favourites.contains(name)) {
-                    favourites.remove(name);
-                    favouriteUrls.remove(name);
-                } else {
-                    favourites.add(name);
-                    favouriteUrls.put(name, url);
-                }
-                getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                    .putStringSet("favourites", new LinkedHashSet<>(favourites))
-                    .putString("url_" + name, favourites.contains(name) ? url : "")
-                    .apply();
+                boolean adding = !favourites.contains(name);
+                setChannelFavourite(name, url, logoUrl, epgStreamId, "", adding);
                 holder.fav.setText(favourites.contains(name) ? "★" : "☆");
+                Toast.makeText(MainActivity.this, adding ? "Added to My List ★" : "Removed from My List", Toast.LENGTH_SHORT).show();
             });
 
             if (holder.details != null) {
@@ -4056,39 +4056,41 @@ public class MainActivity extends Activity {
                     playDemo(ch[0], ch[2]);
                 });
 
-                channelList.setOnItemLongClickListener((parent, view, position, id) -> {
-                    if (position < 0 || position >= filtered.size()) return false;
+                attachTvListLongPressAndLeftNav(channelList, () -> {
+                    int catIdx = 0;
+                    for (int i = 0; i < categoryEntries.size(); i++) {
+                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                            catIdx = i;
+                            break;
+                        }
+                    }
+                    categoryList.setSelectionFromTop(catIdx, dp(140));
+                    categoryList.requestFocus();
+                }, position -> {
+                    if (position < 0 || position >= filtered.size()) return;
                     String[] ch = filtered.get(position);
                     String chName = ch[0];
                     String chUrl = ch[2];
+                    String chLogo = ch.length > 3 ? ch[3] : "";
                     boolean isFav = favourites.contains(chName);
                     Integer h = streamHealth.get(chUrl);
                     int verCount = findOtherChannelVersions(chName, chUrl).size();
                     String[] options = new String[]{
+                        isFav ? "☆  Remove from My List" : "★  Add to My List",
                         (h != null && h < 0) ? "▶  Try Playing Anyway" : "▶  Play " + chName,
                         "⇄  Other Versions (" + verCount + ")",
-                        isFav ? "☆  Remove from My List" : "★  Add to My List",
                         "↻  Re-check Stream Health"
                     };
                     ThemeDialogs.showMenu(MainActivity.this, "▶", chName, options, -1, which -> {
                         if (which == 0) {
+                            setChannelFavourite(chName, chUrl, chLogo, "", "Free TV", !isFav);
+                            applyFilter.accept(false, false);
+                            Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                        } else if (which == 1) {
                             freeLastChannelIndex = position;
                             playDemo(chName, chUrl);
-                        } else if (which == 1) {
-                            showChannelVersionsDialog(chName, chUrl);
                         } else if (which == 2) {
-                            if (isFav) {
-                                favourites.remove(chName);
-                                favouriteUrls.remove(chName);
-                            } else {
-                                favourites.add(chName);
-                                favouriteUrls.put(chName, chUrl);
-                            }
-                            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                                .putStringSet("favourites", new LinkedHashSet<>(favourites))
-                                .putString("url_" + chName, favourites.contains(chName) ? chUrl : "")
-                                .apply();
-                            applyFilter.accept(false, false);
+                            showChannelVersionsDialog(chName, chUrl);
                         } else if (which == 3) {
                             streamHealth.remove(chUrl);
                             applyFilter.accept(false, false);
@@ -4099,27 +4101,11 @@ public class MainActivity extends Activity {
                             });
                         }
                     }, "CLOSE");
-                    return true;
                 });
 
                 categoryList.setOnKeyListener((v, keyCode, event) -> {
                     if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && !filtered.isEmpty()) {
                         channelList.requestFocus();
-                        return true;
-                    }
-                    return false;
-                });
-                channelList.setOnKeyListener((v, keyCode, event) -> {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                        int catIdx = 0;
-                        for (int i = 0; i < categoryEntries.size(); i++) {
-                            if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
-                                catIdx = i;
-                                break;
-                            }
-                        }
-                        categoryList.setSelectionFromTop(catIdx, dp(140));
-                        categoryList.requestFocus();
                         return true;
                     }
                     return false;
@@ -4247,34 +4233,11 @@ public class MainActivity extends Activity {
         nextView.setText("");
         epgExecutor.execute(() -> {
             if (!streamId.equals(nowView.getTag())) return;
-            String nowTitle = "No information";
-            String nextTitle = "";
-            String nowTime = "";
-            try {
-                String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
-                String address = providerServer + "/player_api.php" + credentials
-                    + "&action=get_short_epg&stream_id=" + enc(streamId) + "&limit=2";
-                JSONObject response = new JSONObject(httpGet(address));
-                JSONArray programmes = response.optJSONArray("epg_list");
-                if (programmes == null) programmes = response.optJSONArray("epg");
-                if (programmes == null) programmes = response.optJSONArray("epg_listings");
-                if (programmes != null && programmes.length() > 0) {
-                    JSONObject current = programmes.optJSONObject(0);
-                    JSONObject next = programmes.length() > 1 ? programmes.optJSONObject(1) : null;
-                    if (current != null) {
-                        nowTitle = decodeEpgText(current.optString("title", "No information"));
-                        String s = epgTime(current, "start", "start_timestamp");
-                        String e = epgTime(current, "end", "stop_timestamp");
-                        if (!s.isEmpty() || !e.isEmpty()) nowTime = s + (s.isEmpty() || e.isEmpty() ? "" : " - ") + e;
-                    }
-                    if (next != null) {
-                        nextTitle = decodeEpgText(next.optString("title", ""));
-                    }
-                }
-            } catch (Exception ignored) { }
-            epgCache.put(streamId, new String[]{nowTitle, nextTitle, nowTime});
-            final String nowResult = nowTitle;
-            final String nextResult = nextTitle;
+            String[] pair = fetchShortEpgPair(providerServer, providerUser, providerPass, streamId);
+            if (pair == null) pair = new String[]{"No information", "", ""};
+            epgCache.put(streamId, pair);
+            final String nowResult = pair[0];
+            final String nextResult = pair[1];
             runOnUiThread(() -> {
                 if (isFinishing() || !streamId.equals(nowView.getTag())) return;
                 nowView.setText(nowResult);
@@ -4826,6 +4789,236 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean hasMeaningfulProgram(String title) {
+        if (title == null) return false;
+        String t = title.trim();
+        return !t.isEmpty()
+            && !"No information".equalsIgnoreCase(t)
+            && !"No programme data".equalsIgnoreCase(t)
+            && !"Programme information unavailable".equalsIgnoreCase(t)
+            && !"Loading…".equals(t);
+    }
+
+    private void setChannelFavourite(String name, String url, String logoUrl, String streamId, String sourceLabel, boolean add) {
+        if (name == null || name.isEmpty()) return;
+        android.content.SharedPreferences.Editor ed = getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit();
+        if (add && url != null && !url.isEmpty()) {
+            favourites.add(name);
+            favouriteUrls.put(name, url);
+            ed.putString("url_" + name, url);
+            if (logoUrl != null && !logoUrl.isEmpty()) ed.putString("fav_logo_" + name, logoUrl);
+            if (streamId != null && !streamId.isEmpty()) ed.putString("fav_id_" + name, streamId);
+            if (sourceLabel != null && !sourceLabel.isEmpty()) ed.putString("fav_src_" + name, sourceLabel);
+        } else {
+            favourites.remove(name);
+            favouriteUrls.remove(name);
+            ed.remove("url_" + name)
+                .remove("fav_logo_" + name)
+                .remove("fav_id_" + name)
+                .remove("fav_src_" + name);
+        }
+        ed.putStringSet("favourites", new LinkedHashSet<>(favourites)).apply();
+    }
+
+    private String[] parseXtreamLiveCredentialsFromUrl(String url) {
+        if (url == null || url.isEmpty()) return null;
+        int liveIdx = url.indexOf("/live/");
+        if (liveIdx <= 0) return null;
+        String srv = url.substring(0, liveIdx);
+        String tail = url.substring(liveIdx + 6);
+        String[] parts = tail.split("/");
+        if (parts.length < 3) return null;
+        String rawId = parts[2];
+        int q = rawId.indexOf('?');
+        if (q >= 0) rawId = rawId.substring(0, q);
+        int dot = rawId.lastIndexOf('.');
+        if (dot > 0) rawId = rawId.substring(0, dot);
+        if (rawId.isEmpty()) return null;
+        for (int i = 0; i < rawId.length(); i++) {
+            if (!Character.isDigit(rawId.charAt(i))) return null;
+        }
+        try {
+            String u = java.net.URLDecoder.decode(parts[0], "UTF-8");
+            String p = java.net.URLDecoder.decode(parts[1], "UTF-8");
+            return new String[]{srv, u, p, rawId};
+        } catch (Exception e) {
+            return new String[]{srv, parts[0], parts[1], rawId};
+        }
+    }
+
+    private String[] fetchShortEpgPair(String server, String user, String pass, String streamId) {
+        if (server == null || server.isEmpty() || user == null || user.isEmpty()
+                || pass == null || pass.isEmpty() || streamId == null || streamId.isEmpty()) {
+            return null;
+        }
+        try {
+            String credentials = "?username=" + enc(user) + "&password=" + enc(pass);
+            String address = server + "/player_api.php" + credentials
+                + "&action=get_short_epg&stream_id=" + enc(streamId) + "&limit=2";
+            JSONObject response = new JSONObject(httpGet(address));
+            JSONArray programmes = response.optJSONArray("epg_list");
+            if (programmes == null) programmes = response.optJSONArray("epg");
+            if (programmes == null) programmes = response.optJSONArray("epg_listings");
+            String nowTitle = "No information";
+            String nextTitle = "";
+            String nowTime = "";
+            if (programmes != null && programmes.length() > 0) {
+                JSONObject current = programmes.optJSONObject(0);
+                JSONObject next = programmes.length() > 1 ? programmes.optJSONObject(1) : null;
+                if (current != null) {
+                    nowTitle = decodeEpgText(current.optString("title", "No information"));
+                    String s = epgTime(current, "start", "start_timestamp");
+                    String e = epgTime(current, "end", "stop_timestamp");
+                    if (!s.isEmpty() || !e.isEmpty()) nowTime = s + (s.isEmpty() || e.isEmpty() ? "" : " - ") + e;
+                }
+                if (next != null) {
+                    nextTitle = decodeEpgText(next.optString("title", ""));
+                }
+            }
+            return new String[]{nowTitle, nextTitle, nowTime};
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String[] resolveFavouriteMeta(String name, String url, android.content.SharedPreferences prefs) {
+        String logoUrl = prefs.getString("fav_logo_" + name, "");
+        String streamId = prefs.getString("fav_id_" + name, "");
+        String sourceLabel = prefs.getString("fav_src_" + name, "");
+
+        ProviderChannelData cache = providerChannelCache;
+        if (cache != null && cache.channels != null) {
+            String[] byUrl = null;
+            String[] byName = null;
+            for (String[] ch : cache.channels) {
+                if (ch[2].equals(url)) { byUrl = ch; break; }
+                if (byName == null && ch[0].equals(name)) byName = ch;
+            }
+            String[] hit = byUrl != null ? byUrl : byName;
+            if (hit != null) {
+                if (logoUrl.isEmpty() && hit.length > 3) logoUrl = hit[3];
+                if (streamId.isEmpty() && hit.length > 4) streamId = hit[4];
+                if (sourceLabel.isEmpty() && hit.length > 7) sourceLabel = hit[7];
+            }
+        }
+
+        String xtServer = "";
+        String xtUser = "";
+        String xtPass = "";
+        String[] parsed = parseXtreamLiveCredentialsFromUrl(url);
+        if (parsed != null) {
+            xtServer = parsed[0];
+            xtUser = parsed[1];
+            xtPass = parsed[2];
+            if (streamId.isEmpty()) streamId = parsed[3];
+        } else if (!streamId.isEmpty() && !providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty()) {
+            xtServer = providerServer;
+            xtUser = providerUser;
+            xtPass = providerPass;
+        }
+
+        String fallbackNow;
+        PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
+        if (prog != null && prog.watched) {
+            fallbackNow = "✓ Watched";
+        } else if (prog != null && prog.hasResumePoint()) {
+            fallbackNow = "▶ Resume " + PlaylistStore.formatDurationMs(prog.positionMs);
+        } else if (url != null && url.contains("/movie/")) {
+            fallbackNow = sourceLabel.isEmpty() ? "Movie • On Demand" : "Movie • " + sourceLabel;
+        } else if (!sourceLabel.isEmpty()) {
+            fallbackNow = "Live • " + sourceLabel;
+        } else if (!streamId.isEmpty()) {
+            fallbackNow = "Live TV • No guide listed";
+        } else {
+            fallbackNow = "Saved favourite";
+        }
+        return new String[]{logoUrl, streamId, sourceLabel, fallbackNow, xtServer, xtUser, xtPass};
+    }
+
+    private void attachTvListLongPressAndLeftNav(ListView listView, Runnable onDpadLeft,
+            java.util.function.IntConsumer onLongPressOk) {
+        final Handler lpHandler = new Handler(Looper.getMainLooper());
+        final boolean[] lpTriggered = {false};
+        final int[] lpTargetPos = {-1};
+        final long[] lastPopupAt = {0L};
+        final java.util.function.IntConsumer triggerSafe = pos -> {
+            if (pos < 0 || onLongPressOk == null) return;
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastPopupAt[0] < 350L) return;
+            lastPopupAt[0] = now;
+            onLongPressOk.accept(pos);
+        };
+        final Runnable lpRunnable = () -> {
+            int pos = lpTargetPos[0];
+            if (pos >= 0 && listView.hasFocus()) {
+                lpTriggered[0] = true;
+                listView.setPressed(false);
+                triggerSafe.accept(pos);
+            }
+        };
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            lpHandler.removeCallbacks(lpRunnable);
+            lpTriggered[0] = true;
+            triggerSafe.accept(position);
+            return true;
+        });
+        listView.setOnKeyListener((v, keyCode, event) -> {
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT && onDpadLeft != null) {
+                lpHandler.removeCallbacks(lpRunnable);
+                lpTriggered[0] = false;
+                onDpadLeft.run();
+                return true;
+            }
+            boolean isOk = keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+            if (isOk) {
+                if (action == KeyEvent.ACTION_DOWN) {
+                    if (event.getRepeatCount() == 0) {
+                        lpTriggered[0] = false;
+                        lpTargetPos[0] = listView.getSelectedItemPosition();
+                        lpHandler.removeCallbacks(lpRunnable);
+                        if (lpTargetPos[0] >= 0) {
+                            lpHandler.postDelayed(lpRunnable, 480L);
+                        }
+                        return false;
+                    }
+                    if (!lpTriggered[0] && ((event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0 || event.getRepeatCount() >= 4)) {
+                        lpHandler.removeCallbacks(lpRunnable);
+                        int pos = listView.getSelectedItemPosition();
+                        if (pos >= 0) {
+                            lpTriggered[0] = true;
+                            listView.setPressed(false);
+                            triggerSafe.accept(pos);
+                        }
+                    }
+                    return lpTriggered[0];
+                } else if (action == KeyEvent.ACTION_UP) {
+                    lpHandler.removeCallbacks(lpRunnable);
+                    if (lpTriggered[0]) {
+                        lpTriggered[0] = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_MENU && event.getRepeatCount() == 0) {
+                lpHandler.removeCallbacks(lpRunnable);
+                int pos = listView.getSelectedItemPosition();
+                if (pos >= 0) {
+                    triggerSafe.accept(pos);
+                    return true;
+                }
+            }
+            if (action == KeyEvent.ACTION_DOWN) {
+                lpHandler.removeCallbacks(lpRunnable);
+                lpTriggered[0] = false;
+            }
+            return false;
+        });
+    }
+
     private void showFavourites() {
         java.util.ArrayList<String[]> items = new java.util.ArrayList<>();
         for (String name : favourites) {
@@ -4833,12 +5026,14 @@ public class MainActivity extends Activity {
             if (url != null && !url.isEmpty()) items.add(new String[]{name, "Saved favourite", url});
         }
         showCatalog("FAVOURITES", "My List",
-            items.isEmpty() ? "Nothing saved yet. Long-press OK on any channel to add it to My List." : items.size() + " saved channels and videos",
+            items.isEmpty() ? "Nothing saved yet. Long-press OK on any channel to add it to My List." : items.size() + " saved channels • Live programmes update automatically",
             items.toArray(new String[0][]));
     }
 
     private void showCatalog(String section, String heading, String subtitle, String[][] initialItems) {
         activeBrowseSection = section;
+        final boolean isFavouritesScreen = "FAVOURITES".equals(section);
+        final android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         LinearLayout root = createRoot(section);
         LinearLayout contentPane = new LinearLayout(this);
         contentPane.setOrientation(LinearLayout.VERTICAL);
@@ -4868,7 +5063,7 @@ public class MainActivity extends Activity {
 
         TextView titleView = text(heading, 20, WHITE, true);
         titleRow.addView(titleView);
-        if (!"FAVOURITES".equals(section)) {
+        if (!isFavouritesScreen) {
             TextView badge = text("DEMO", 10, RED, true);
             badge.setPadding(dp(10), dp(2), dp(8), dp(2));
             titleRow.addView(badge);
@@ -4904,8 +5099,8 @@ public class MainActivity extends Activity {
         colHeader.setBackgroundColor(RAIL_BG);
         colHeader.setPadding(dp(16), dp(6), dp(16), dp(6));
         contentPane.addView(colHeader, params(-1, 30));
-        colHeader.addView(text("CHANNEL / TITLE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 1.3f));
-        colHeader.addView(text("SOURCE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, 0.7f));
+        colHeader.addView(text("CHANNEL / TITLE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, isFavouritesScreen ? 1.05f : 1.3f));
+        colHeader.addView(text(isFavouritesScreen ? "WHAT'S PLAYING" : "SOURCE", 11, MUTED, true), new LinearLayout.LayoutParams(0, -2, isFavouritesScreen ? 1.15f : 0.7f));
 
         View headerDiv = new View(this);
         headerDiv.setBackgroundColor(DIVIDER);
@@ -4946,7 +5141,7 @@ public class MainActivity extends Activity {
                     LinearLayout titleCol = new LinearLayout(MainActivity.this);
                     titleCol.setOrientation(LinearLayout.HORIZONTAL);
                     titleCol.setGravity(Gravity.CENTER_VERTICAL);
-                    row.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1.3f));
+                    row.addView(titleCol, new LinearLayout.LayoutParams(0, -2, isFavouritesScreen ? 1.05f : 1.3f));
 
                     holder.logo = text("", 12, WHITE, true);
                     holder.logo.setGravity(Gravity.CENTER);
@@ -4964,7 +5159,7 @@ public class MainActivity extends Activity {
                     holder.now = text("", 12, MUTED, false);
                     holder.now.setSingleLine(true);
                     holder.now.setEllipsize(TextUtils.TruncateAt.END);
-                    row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, 0.7f));
+                    row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, isFavouritesScreen ? 1.15f : 0.7f));
 
                     row.setTag(holder);
                     convertView = row;
@@ -4974,19 +5169,86 @@ public class MainActivity extends Activity {
 
                 String[] item = listItems.get(position);
                 String name = item[0];
-                boolean isPlaying = (!lastPlayedChannelUrl.isEmpty() && item[2].equals(lastPlayedChannelUrl))
+                String url = item[2];
+                boolean isPlaying = (!lastPlayedChannelUrl.isEmpty() && url.equals(lastPlayedChannelUrl))
                     || name.equals(lastPlayedChannelName);
                 boolean isFav = favourites.contains(name);
                 String prefix = isPlaying ? "▶ " : "";
                 String suffix = isFav ? "  ★" : "";
                 holder.name.setText(prefix + name + suffix);
                 holder.name.setTextColor(isPlaying ? RED : WHITE);
-                holder.now.setText(item[1]);
-                loadChannelLogo(holder.logo, name, item.length > 3 ? item[3] : "", 38);
+
+                if (isFavouritesScreen) {
+                    String[] meta = resolveFavouriteMeta(name, url, prefs);
+                    String logoUrl = meta[0];
+                    String streamId = meta[1];
+                    String fallbackNow = meta[3];
+                    String xtServer = meta[4];
+                    String xtUser = meta[5];
+                    String xtPass = meta[6];
+                    loadChannelLogo(holder.logo, name, logoUrl, 38);
+                    holder.now.setTag(url);
+
+                    if (!streamId.isEmpty() && !xtServer.isEmpty() && !xtUser.isEmpty() && !xtPass.isEmpty()) {
+                        String cacheKey = xtServer.equals(providerServer) ? streamId : (xtServer + "|" + streamId);
+                        String[] cached = epgCache.get(cacheKey);
+                        if (cached != null) {
+                            if (hasMeaningfulProgram(cached[0])) {
+                                String line = cached[0] + (cached[1].isEmpty() ? "" : "  • Next: " + cached[1]);
+                                holder.now.setText(line);
+                                holder.now.setTextColor(WHITE);
+                            } else {
+                                holder.now.setText(fallbackNow);
+                                holder.now.setTextColor(MUTED);
+                            }
+                        } else {
+                            holder.now.setText("Checking now playing…");
+                            holder.now.setTextColor(MUTED);
+                            final TextView targetNow = holder.now;
+                            final String fFallback = fallbackNow;
+                            epgExecutor.execute(() -> {
+                                String[] pair = fetchShortEpgPair(xtServer, xtUser, xtPass, streamId);
+                                if (pair == null) pair = new String[]{"No information", "", ""};
+                                epgCache.put(cacheKey, pair);
+                                final String[] result = pair;
+                                runOnUiThread(() -> {
+                                    if (isFinishing() || contentPane.getParent() == null || !url.equals(targetNow.getTag())) return;
+                                    if (hasMeaningfulProgram(result[0])) {
+                                        String line = result[0] + (result[1].isEmpty() ? "" : "  • Next: " + result[1]);
+                                        targetNow.setText(line);
+                                        targetNow.setTextColor(WHITE);
+                                    } else {
+                                        targetNow.setText(fFallback);
+                                        targetNow.setTextColor(MUTED);
+                                    }
+                                });
+                            });
+                        }
+                    } else {
+                        holder.now.setText(fallbackNow);
+                        holder.now.setTextColor(MUTED);
+                    }
+                } else {
+                    holder.now.setTag(null);
+                    holder.now.setText(item[1]);
+                    holder.now.setTextColor(MUTED);
+                    loadChannelLogo(holder.logo, name, item.length > 3 ? item[3] : "", 38);
+                }
                 return convertView;
             }
         };
         listView.setAdapter(adapter);
+
+        if (isFavouritesScreen && hasAnyEnabledPlaylist() && providerChannelCache == null) {
+            playlistExecutor.execute(() -> {
+                try {
+                    loadProviderChannelData();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && contentPane.getParent() != null) adapter.notifyDataSetChanged();
+                    });
+                } catch (Exception ignored) { }
+            });
+        }
 
         listView.setOnItemClickListener((parent, view, position, id) -> {
             if (position >= 0 && position < listItems.size()) {
@@ -4996,46 +5258,44 @@ public class MainActivity extends Activity {
             }
         });
 
-        listView.setOnItemLongClickListener((parent, view, position, id) -> {
-            if (position < 0 || position >= listItems.size()) return false;
+        attachTvListLongPressAndLeftNav(listView, null, position -> {
+            if (position < 0 || position >= listItems.size()) return;
             String[] item = listItems.get(position);
             String name = item[0];
             String url = item[2];
+            String[] meta = isFavouritesScreen ? resolveFavouriteMeta(name, url, prefs) : null;
+            String logoUrl = meta != null ? meta[0] : (item.length > 3 ? item[3] : "");
+            String streamId = meta != null ? meta[1] : "";
+            String srcLabel = meta != null ? meta[2] : "";
             boolean isFav = favourites.contains(name);
             int verCount = findOtherChannelVersions(name, url).size();
-            String[] options = new String[]{
-                "▶  Play " + name,
-                "⇄  Other Versions (" + verCount + ")",
-                isFav ? "☆  Remove from My List" : "★  Add to My List"
-            };
-            ThemeDialogs.showMenu(MainActivity.this, "★", name, options, -1, which -> {
+
+            ArrayList<String> optList = new ArrayList<>();
+            optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
+            optList.add("▶  Play " + name);
+            optList.add("⇄  Other Versions (" + verCount + ")");
+            if (!streamId.isEmpty()) optList.add("ⓘ  Programme & Catch-up Details");
+
+            ThemeDialogs.showMenu(MainActivity.this, "★", name, optList.toArray(new String[0]), -1, which -> {
                 if (which == 0) {
-                    catalogLastIndex = position;
-                    playDemo(name, url);
-                } else if (which == 1) {
-                    showChannelVersionsDialog(name, url);
-                } else if (which == 2) {
-                    if (isFav) {
-                        favourites.remove(name);
-                        favouriteUrls.remove(name);
-                        if ("FAVOURITES".equals(section)) listItems.remove(position);
-                    } else {
-                        favourites.add(name);
-                        favouriteUrls.put(name, url);
-                    }
-                    getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                        .putStringSet("favourites", new LinkedHashSet<>(favourites))
-                        .putString("url_" + name, favourites.contains(name) ? url : "")
-                        .apply();
-                    if ("FAVOURITES".equals(section)) {
+                    setChannelFavourite(name, url, logoUrl, streamId, srcLabel, !isFav);
+                    if (isFav && isFavouritesScreen) listItems.remove(position);
+                    if (isFavouritesScreen) {
                         subView.setText(listItems.isEmpty()
                             ? "Nothing saved yet. Long-press OK on any channel to add it to My List."
-                            : listItems.size() + " saved channels and videos");
+                            : listItems.size() + " saved channels • Live programmes update automatically");
                     }
                     adapter.notifyDataSetChanged();
+                    Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                } else if (which == 1) {
+                    catalogLastIndex = position;
+                    playDemo(name, url);
+                } else if (which == 2) {
+                    showChannelVersionsDialog(name, url);
+                } else if (!streamId.isEmpty() && which == 3) {
+                    loadProgrammeDetails(name, streamId);
                 }
             }, "CLOSE");
-            return true;
         });
 
         sortChip.setOnClickListener(v -> {
@@ -5137,17 +5397,8 @@ public class MainActivity extends Activity {
         fp.rightMargin = dp(8);
         row.addView(fav, fp);
         fav.setOnClickListener(v -> {
-            if (favourites.contains(name)) {
-                favourites.remove(name);
-                favouriteUrls.remove(name);
-            } else {
-                favourites.add(name);
-                favouriteUrls.put(name, url);
-            }
-            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                .putStringSet("favourites", new LinkedHashSet<>(favourites))
-                .putString("url_" + name, favourites.contains(name) ? url : "")
-                .apply();
+            boolean adding = !favourites.contains(name);
+            setChannelFavourite(name, url, logoUrl, epgStreamId, "", adding);
             fav.setText(favourites.contains(name) ? "★" : "☆");
         });
 
@@ -5171,26 +5422,12 @@ public class MainActivity extends Activity {
     private void loadNowNext(TextView target, String streamId) {
         target.setTag(streamId);
         epgExecutor.execute(() -> {
+            String[] pair = fetchShortEpgPair(providerServer, providerUser, providerPass, streamId);
             String display;
-            try {
-                String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
-                String address = providerServer + "/player_api.php" + credentials
-                    + "&action=get_short_epg&stream_id=" + enc(streamId) + "&limit=2";
-                JSONObject response = new JSONObject(httpGet(address));
-                JSONArray programmes = response.optJSONArray("epg_list");
-                if (programmes == null) programmes = response.optJSONArray("epg");
-                if (programmes == null) programmes = response.optJSONArray("epg_listings");
-                if (programmes == null || programmes.length() == 0) {
-                    display = "NOW: Guide unavailable";
-                } else {
-                    JSONObject current = programmes.optJSONObject(0);
-                    JSONObject next = programmes.length() > 1 ? programmes.optJSONObject(1) : null;
-                    String currentTitle = current == null ? "Unavailable" : decodeEpgText(current.optString("title", "Programme information unavailable"));
-                    String nextTitle = next == null ? "Unavailable" : decodeEpgText(next.optString("title", "Programme information unavailable"));
-                    display = "NOW: " + currentTitle + "   •   NEXT: " + nextTitle;
-                }
-            } catch (Exception e) {
-                display = "NOW / NEXT: Guide unavailable";
+            if (pair == null || !hasMeaningfulProgram(pair[0])) {
+                display = "NOW: Guide unavailable";
+            } else {
+                display = "NOW: " + pair[0] + "   •   NEXT: " + (pair[1].isEmpty() ? "Unavailable" : pair[1]);
             }
             final String result = display;
             runOnUiThread(() -> {
