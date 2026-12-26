@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +48,59 @@ jobs:
             exit 1
           fi
           gradle :app:assembleRelease --no-daemon
+
+      - name: Publish GitHub Release for TV self-update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="$RUNNER_TEMP/Canadian-IPTV-release.apk"
+          VER_OUT="$RUNNER_TEMP/version.json"
+          NOTES_OUT="$RUNNER_TEMP/release-notes.txt"
+          cp "$APK_SRC" "$APK_OUT"
+
+          TAG="v0.1.${RUN_NUM}"
+          SUBJ=$(git log -1 --pretty=%s 2>/dev/null || echo "Release $TAG")
+          BODY=$(git log -1 --pretty=%b 2>/dev/null | grep -v '^[[:space:]]*$' | head -n 1 || true)
+          if [ -n "$BODY" ] && printf '%s' "$SUBJ" | grep -q "^Merge pull request"; then
+            NOTES="$BODY"
+          else
+            NOTES="$SUBJ"
+          fi
+          printf '%s\n' "$NOTES" > "$NOTES_OUT"
+
+          python3 - "$APK_OUT" "$VER_OUT" "$REPO" "$RUN_NUM" "$TAG" "$NOTES" << 'PY'
+          import hashlib, json, os, sys
+          apk_path, out_path, repo, run_num, tag, notes = sys.argv[1:7]
+          h = hashlib.sha256()
+          with open(apk_path, "rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          data = {
+              "versionCode": int(run_num),
+              "versionName": f"0.1.{run_num}",
+              "tagName": tag,
+              "apkName": "Canadian-IPTV-release.apk",
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/Canadian-IPTV-release.apk",
+              "size": os.path.getsize(apk_path),
+              "sha256": h.hexdigest(),
+              "notes": notes,
+          }
+          with open(out_path, "w") as f:
+              json.dump(data, f, indent=2)
+          PY
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_OUT" "$VER_OUT" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "$APK_OUT" "$VER_OUT" \
+              --repo "$REPO" \
+              --title "Canadian IPTV $TAG" \
+              --notes-file "$NOTES_OUT" \
+              --latest
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

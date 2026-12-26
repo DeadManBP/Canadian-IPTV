@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        AppUpdater.onHostResume(this);
         playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null) + " pausedByLifecycle=" + playerPausedByLifecycle);
         if (playerOpen && activePlayer != null && playerPausedByLifecycle) {
             playerPausedByLifecycle = false;
@@ -245,6 +246,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         reloadAppStateFromPrefs();
+        AppUpdater.cleanupOldApks(this);
         refreshPrimaryXtreamAccountSilent();
 
         android.content.SharedPreferences saved = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
@@ -347,24 +349,32 @@ public class MainActivity extends Activity {
             playDemo(lastPlayedChannelName, lastPlayedChannelUrl);
             return;
         }
+        boolean opened = false;
         if ("LAST_SECTION".equals(startupMode)) {
             String lastSection = saved.getString("last_section", "HOME");
-            if ("LIVE TV".equals(lastSection) && hasAnyEnabledPlaylist()) { showProviderLiveTv(); return; }
-            if ("GUIDE".equals(lastSection) && hasAnyEnabledPlaylist()) { showTvGuide(); return; }
-            if ("FREE TV".equals(lastSection)) { showLiveTv(); return; }
-            if ("MOVIES".equals(lastSection) && !providerServer.isEmpty()) { showMovies(); return; }
-            if ("SERIES".equals(lastSection) && !providerServer.isEmpty()) { showSeries(); return; }
-            if ("FAVOURITES".equals(lastSection)) { showFavourites(); return; }
+            if ("LIVE TV".equals(lastSection) && hasAnyEnabledPlaylist()) { showProviderLiveTv(); opened = true; }
+            else if ("GUIDE".equals(lastSection) && hasAnyEnabledPlaylist()) { showTvGuide(); opened = true; }
+            else if ("FREE TV".equals(lastSection)) { showLiveTv(); opened = true; }
+            else if ("MOVIES".equals(lastSection) && !providerServer.isEmpty()) { showMovies(); opened = true; }
+            else if ("SERIES".equals(lastSection) && !providerServer.isEmpty()) { showSeries(); opened = true; }
+            else if ("FAVOURITES".equals(lastSection)) { showFavourites(); opened = true; }
         }
-        if ("HOME".equals(startupMode) && hasAnyEnabledPlaylist() && !saved.contains("startup_mode")) {
-            showProviderLiveTv();
-        } else if ("HOME".equals(startupMode)) {
-            showHome();
-        } else if (hasAnyEnabledPlaylist()) {
-            showProviderLiveTv();
-        } else {
-            showHome();
+        if (!opened) {
+            if ("HOME".equals(startupMode) && hasAnyEnabledPlaylist() && !saved.contains("startup_mode")) {
+                showProviderLiveTv();
+            } else if ("HOME".equals(startupMode)) {
+                showHome();
+            } else if (hasAnyEnabledPlaylist()) {
+                showProviderLiveTv();
+            } else {
+                showHome();
+            }
         }
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (!isFinishing() && !isDestroyed() && !playerOpen) {
+                AppUpdater.checkForUpdates(MainActivity.this, true, () -> playerOpen);
+            }
+        }, 1500L);
     }
 
     private void verifyParentalPin(String title, String subtitle, Runnable onSuccess, Runnable onCancel) {
@@ -538,11 +548,11 @@ public class MainActivity extends Activity {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         bannerText.addView(titleRow, params(-1, -2));
         titleRow.addView(text("Settings", 20, WHITE, true));
-        TextView badge = text("STARTUP • PLAYBACK • PARENTAL • BACKUP", 10, RED, true);
+        TextView badge = text("v" + AppUpdater.getVersionName(this) + " • UPDATES • PLAYBACK • PIN", 10, RED, true);
         badge.setPadding(dp(10), dp(2), dp(8), dp(2));
         titleRow.addView(badge);
 
-        TextView subView = text("Configure startup behavior, stream decoder, group cleanup, PIN locks, and JSON backup.", 12, MUTED, false);
+        TextView subView = text("Check for APK updates, configure startup, decoder, group cleanup, PIN locks, and JSON backup.", 12, MUTED, false);
         subView.setSingleLine(true);
         subView.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams subP = params(-1, -2);
@@ -577,6 +587,18 @@ public class MainActivity extends Activity {
             boolean lockAdult = prefs.getBoolean("parental_lock_adult", false);
             boolean lockStartup = prefs.getBoolean("parental_lock_startup", false);
             boolean lockSettings = prefs.getBoolean("parental_lock_settings", false);
+            boolean autoCheckUpdates = prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, true);
+            String installedVerLabel = "v" + AppUpdater.getVersionName(this) + " (build " + AppUpdater.getVersionCode(this) + ")";
+
+            rows.add(new String[]{"H", "APP UPDATES", ""});
+            actions.add(null);
+            rows.add(new String[]{"I", "⬇   Check for App Updates", "Installed: " + installedVerLabel + " • Downloads & installs directly on TV", "CHECK NOW"});
+            actions.add(() -> AppUpdater.checkForUpdates(this, false, () -> playerOpen));
+            rows.add(new String[]{"I", "Auto-Check Updates on Launch", "Prompt when a newer release APK is available on GitHub", autoCheckUpdates ? "ON" : "OFF"});
+            actions.add(() -> {
+                prefs.edit().putBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, !autoCheckUpdates).apply();
+                renderSettingsScreen();
+            });
 
             rows.add(new String[]{"H", "STARTUP & DISPLAY", ""});
             actions.add(null);
@@ -2828,6 +2850,9 @@ public class MainActivity extends Activity {
 
         actions.add(new String[]{"⇄   Sources & Playlists", hasSources ? "Manage Xtream, M3U playlists & Phone QR setup" : "Add Xtream Codes or M3U playlist"});
         runners.add(this::showProviderLogin);
+
+        actions.add(new String[]{"⬇   App Updates", "Installed v" + AppUpdater.getVersionName(this) + " • Check & install latest APK on TV"});
+        runners.add(() -> AppUpdater.checkForUpdates(this, false, () -> playerOpen));
 
         actions.add(new String[]{"⚙   Settings", "Startup, overscan, decoder, parental PIN & backup"});
         runners.add(this::showSettings);
