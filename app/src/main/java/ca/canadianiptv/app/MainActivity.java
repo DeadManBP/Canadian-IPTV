@@ -167,6 +167,7 @@ public class MainActivity extends Activity {
     private final String LIVE_TEST = "https://demo.unified-streaming.com/k8s/live/stable/live.isml/.m3u8";
     private final String CANADA_PLAYLIST = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8";
     private static final String IPTV_ORG_CATEGORY_URL = "https://iptv-org.github.io/iptv/index.category.m3u";
+    private static final String FREE_TV_CANADA_MD_URL = "https://raw.githubusercontent.com/Free-TV/IPTV/master/lists/canada.md";
     private static final String[][] FREE_SOURCES = {
         {"freetv_ca", "🇨🇦 Canada (Free-TV)", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "canada"},
         {"iptvorg_ca", "🇨🇦 Canada (iptv-org)", "https://iptv-org.github.io/iptv/countries/ca.m3u", ""},
@@ -2207,7 +2208,7 @@ public class MainActivity extends Activity {
         bannerCategory.setPadding(dp(8), dp(2), dp(8), dp(2));
         bannerTitleRow.addView(bannerCategory, params(-2, -2));
 
-        TextView bannerNow = text("Select a channel to watch • Long-press OK for options", 14, WHITE, false);
+        TextView bannerNow = text("Select a channel to watch • Hold OK, ▶ or ★ Options", 14, WHITE, false);
         bannerNow.setSingleLine(true);
         bannerNow.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams bnParams = params(-1, -2);
@@ -2227,6 +2228,10 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams brParams = params(-2, -2);
         brParams.leftMargin = dp(12);
         infoBanner.addView(bannerRight, brParams);
+
+        final java.util.function.IntConsumer[] channelOptionsAction = {null};
+        final int[] currentChannelPos = {0};
+        final ListView[] channelListRef = {null};
 
         LinearLayout topRightRow = new LinearLayout(this);
         topRightRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2252,6 +2257,32 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams qsp = params(-2, -2);
         qsp.leftMargin = dp(10);
         topRightRow.addView(quickSearchChip, qsp);
+
+        TextView quickOptionsChip = text("★ Options", 11, WHITE, true);
+        quickOptionsChip.setPadding(dp(10), dp(4), dp(10), dp(4));
+        quickOptionsChip.setFocusable(true);
+        quickOptionsChip.setClickable(true);
+        quickOptionsChip.setBackground(round(PANEL_LIGHT, 6));
+        quickOptionsChip.setOnFocusChangeListener((v, f) -> {
+            GradientDrawable bg = round(f ? RED : PANEL_LIGHT, 6);
+            if (f) bg.setStroke(dp(1), WHITE);
+            quickOptionsChip.setBackground(bg);
+        });
+        quickOptionsChip.setOnClickListener(v -> {
+            if (channelOptionsAction[0] == null || channelListRef[0] == null || channelListRef[0].getCount() == 0) {
+                Toast.makeText(MainActivity.this, "Select a channel first", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int pos = channelListRef[0].getSelectedItemPosition();
+            if (pos < 0) pos = currentChannelPos[0];
+            if (pos < 0 || pos >= channelListRef[0].getCount()) {
+                pos = Math.max(0, channelListRef[0].getFirstVisiblePosition());
+            }
+            channelOptionsAction[0].accept(Math.min(pos, channelListRef[0].getCount() - 1));
+        });
+        LinearLayout.LayoutParams qop = params(-2, -2);
+        qop.leftMargin = dp(8);
+        topRightRow.addView(quickOptionsChip, qop);
 
         TextView statusText = text("Connecting…", 12, MUTED, false);
         LinearLayout.LayoutParams stParams = params(-2, -2);
@@ -2280,6 +2311,7 @@ public class MainActivity extends Activity {
 
         // Channel + EPG ListView
         ListView channelList = new ListView(this);
+        channelListRef[0] = channelList;
         channelList.setDivider(new ColorDrawable(DIVIDER));
         channelList.setDividerHeight(1);
         channelList.setItemsCanFocus(false);
@@ -2494,10 +2526,11 @@ public class MainActivity extends Activity {
 
                 Runnable updateBanner = () -> {
                     int pos = focusedChannelPos[0];
+                    currentChannelPos[0] = pos;
                     if (pos < 0 || pos >= filtered.size()) {
                         bannerChannel.setText(FAV_CAT.equals(selectedCategory[0]) ? "No favourites saved" : "No channels");
                         bannerCategory.setText("");
-                        bannerNow.setText(FAV_CAT.equals(selectedCategory[0]) ? "Long-press OK on any channel to add it to Favourites." : "");
+                        bannerNow.setText(FAV_CAT.equals(selectedCategory[0]) ? "Hold OK, press ▶, or ★ Options on any channel to save it." : "");
                         bannerNext.setText("");
                         loadChannelLogo(bannerLogo, "TV", "", 62);
                         return;
@@ -2508,7 +2541,7 @@ public class MainActivity extends Activity {
                     loadChannelLogo(bannerLogo, ch[0], ch[3], 62);
                     if (ch[5].isEmpty()) {
                         bannerNow.setText((ch.length > 7 && !ch[7].isEmpty() ? ch[7] : "M3U Stream") + " • Live Feed");
-                        bannerNext.setText("Long-press OK for Versions / Favourite / Hide Group");
+                        bannerNext.setText("Hold OK, ▶ or ★ Options for My List / Versions / Hide");
                         return;
                     }
                     String[] cachedEpg = epgCache.get(ch[5]);
@@ -2517,7 +2550,7 @@ public class MainActivity extends Activity {
                         bannerNext.setText("NEXT: " + cachedEpg[1]);
                     } else {
                         bannerNow.setText("NOW: Loading programme info…");
-                        bannerNext.setText("Long-press OK for Versions / Favourite / Details");
+                        bannerNext.setText("Hold OK, ▶ or ★ Options for My List / Versions / Details");
                     }
                 };
 
@@ -2642,18 +2675,7 @@ public class MainActivity extends Activity {
                     }
                 });
 
-                attachTvListLongPressAndLeftNav(channelList, () -> {
-                    int catIdx = 0;
-                    for (int i = 0; i < categoryEntries.size(); i++) {
-                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
-                            catIdx = i;
-                            break;
-                        }
-                    }
-                    final int targetCatIdx = catIdx;
-                    categoryList.setSelectionFromTop(targetCatIdx, dp(140));
-                    categoryList.requestFocus();
-                }, position -> {
+                final java.util.function.IntConsumer openChannelOptions = position -> {
                     if (position < 0 || position >= filtered.size()) return;
                     String[] ch = filtered.get(position);
                     String chName = ch[0];
@@ -2712,7 +2734,21 @@ public class MainActivity extends Activity {
                     ThemeDialogs.showMenu(MainActivity.this, "GUIDE".equals(selectedSection) ? "▦" : "▣",
                         chName, optList.toArray(new String[0]), -1,
                         which -> optActions.get(which).run(), "CLOSE");
-                });
+                };
+                channelOptionsAction[0] = openChannelOptions;
+
+                attachTvListLongPressAndLeftNav(channelList, () -> {
+                    int catIdx = 0;
+                    for (int i = 0; i < categoryEntries.size(); i++) {
+                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                            catIdx = i;
+                            break;
+                        }
+                    }
+                    final int targetCatIdx = catIdx;
+                    categoryList.setSelectionFromTop(targetCatIdx, dp(140));
+                    categoryList.requestFocus();
+                }, () -> focusedChannelPos[0], true, openChannelOptions);
 
                 // Smooth D-pad navigation from Category Sidebar to Channel List
                 categoryList.setOnKeyListener((v, keyCode, event) -> {
@@ -3169,8 +3205,17 @@ public class MainActivity extends Activity {
             return true;
         });
 
+        final int[] focusedSearchPos = {0};
+        resultsList.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                focusedSearchPos[0] = position;
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        });
+
         resultsList.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= searchResults.size()) return;
+            focusedSearchPos[0] = position;
             String[] hit = searchResults.get(position);
             if ("SERIES".equals(hit[4])) {
                 loadSeriesEpisodes(hit[0], hit[2]);
@@ -3179,7 +3224,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        attachTvListLongPressAndLeftNav(resultsList, null, position -> {
+        attachTvListLongPressAndLeftNav(resultsList, null, () -> focusedSearchPos[0], true, position -> {
             if (position < 0 || position >= searchResults.size()) return;
             String[] hit = searchResults.get(position);
             if ("SERIES".equals(hit[4])) {
@@ -3690,6 +3735,48 @@ public class MainActivity extends Activity {
         return parsed;
     }
 
+    private ArrayList<String[]> parseFreeTvMarkdownSource(String srcId, String srcName,
+            String mdUrl, boolean forceRefresh) throws Exception {
+        ArrayList<String[]> parsed = new ArrayList<>();
+        java.util.regex.Pattern linkPat = java.util.regex.Pattern.compile("\\[[^\\]]*\\]\\((https?://[^)\\s]+)\\)");
+        java.util.regex.Pattern logoPat = java.util.regex.Pattern.compile("src=[\"']([^\"']+)[\"']");
+        try (BufferedReader reader = openFreeM3uReader(mdUrl, forceRefresh)) {
+            String line;
+            String subGroup = "";
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) continue;
+                String lower = trimmed.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("<h2")) {
+                    String heading = trimmed.replaceAll("<[^>]+>", "").trim();
+                    if (!heading.isEmpty()) subGroup = heading;
+                    continue;
+                }
+                if (!trimmed.startsWith("|")) continue;
+                String[] cols = trimmed.split("\\|", -1);
+                if (cols.length < 4) continue;
+                String colIdx = cols[1].trim();
+                if ("#".equals(colIdx) || colIdx.startsWith(":---") || colIdx.startsWith("---")) continue;
+                String chName = cols[2].replaceAll("<[^>]+>", "").trim();
+                if (chName.isEmpty() || "Channel".equalsIgnoreCase(chName)) continue;
+                java.util.regex.Matcher lm = linkPat.matcher(cols[3]);
+                if (!lm.find()) continue;
+                String streamUrl = lm.group(1).trim();
+                if (streamUrl.isEmpty()) continue;
+                String logo = "";
+                if (cols.length > 4) {
+                    java.util.regex.Matcher im = logoPat.matcher(cols[4]);
+                    if (im.find()) {
+                        logo = im.group(1).trim();
+                    }
+                }
+                String dispSrc = subGroup.isEmpty() ? srcName : (srcName + " • " + subGroup);
+                parsed.add(new String[]{chName, dispSrc, streamUrl, logo, srcId, subGroup});
+            }
+        }
+        return parsed;
+    }
+
     private synchronized FreeTvCatalogData loadFreeTvCatalog(boolean forceRefresh) {
         if (!forceRefresh && freeTvCatalogCache != null) {
             return freeTvCatalogCache;
@@ -3704,6 +3791,8 @@ public class MainActivity extends Activity {
                 futures.add(pool.submit(() -> parseFreeM3uSource(
                     src[0], src[1], src[2], src[3], false, hideAdult, forceRefresh)));
             }
+            futures.add(pool.submit(() -> parseFreeTvMarkdownSource(
+                FREE_SOURCES[0][0], FREE_SOURCES[0][1], FREE_TV_CANADA_MD_URL, forceRefresh)));
             futures.add(pool.submit(() -> parseFreeM3uSource(
                 "iptvorg_cat", "iptv-org", IPTV_ORG_CATEGORY_URL, "", true, hideAdult, forceRefresh)));
 
@@ -3939,11 +4028,39 @@ public class MainActivity extends Activity {
         chbParams.leftMargin = dp(6);
         topBtns.addView(checkHealthBtn, chbParams);
 
+        final java.util.function.IntConsumer[] freeOptionsAction = {null};
+        final int[] currentFreePos = {0};
+        final ListView[] freeListRef = {null};
+
         LinearLayout botBtns = new LinearLayout(this);
         botBtns.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bbParams = params(-2, -2);
         bbParams.topMargin = dp(6);
         bannerControls.addView(botBtns, bbParams);
+
+        TextView optionsBtn = text("★  Options", 11, WHITE, true);
+        optionsBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        optionsBtn.setFocusable(true);
+        optionsBtn.setClickable(true);
+        optionsBtn.setBackground(round(PANEL_LIGHT, 6));
+        optionsBtn.setOnFocusChangeListener((v, f) -> {
+            GradientDrawable bg = round(f ? RED : PANEL_LIGHT, 6);
+            if (f) bg.setStroke(dp(1), WHITE);
+            optionsBtn.setBackground(bg);
+        });
+        optionsBtn.setOnClickListener(v -> {
+            if (freeOptionsAction[0] == null || freeListRef[0] == null || freeListRef[0].getCount() == 0) {
+                Toast.makeText(MainActivity.this, "Select a loaded channel first", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int pos = freeListRef[0].getSelectedItemPosition();
+            if (pos < 0) pos = currentFreePos[0];
+            if (pos < 0 || pos >= freeListRef[0].getCount()) {
+                pos = Math.max(0, freeListRef[0].getFirstVisiblePosition());
+            }
+            freeOptionsAction[0].accept(Math.min(pos, freeListRef[0].getCount() - 1));
+        });
+        botBtns.addView(optionsBtn, params(-2, -2));
 
         TextView reloadBtn = text("↻  Reload iptv-org", 11, MUTED, true);
         reloadBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
@@ -3956,7 +4073,9 @@ public class MainActivity extends Activity {
             reloadBtn.setBackground(bg);
             reloadBtn.setTextColor(f ? WHITE : MUTED);
         });
-        botBtns.addView(reloadBtn, params(-2, -2));
+        LinearLayout.LayoutParams rlParams = params(-2, -2);
+        rlParams.leftMargin = dp(6);
+        botBtns.addView(reloadBtn, rlParams);
         reloadBtn.setOnClickListener(v -> showLiveTv(true));
 
         TextView demoBtn = text("▶  Demo Streams", 11, MUTED, true);
@@ -3996,6 +4115,7 @@ public class MainActivity extends Activity {
         contentPane.addView(headerDiv, params(-1, 1));
 
         ListView channelList = new ListView(this);
+        freeListRef[0] = channelList;
         channelList.setDivider(new ColorDrawable(DIVIDER));
         channelList.setDividerHeight(1);
         channelList.setItemsCanFocus(false);
@@ -4188,6 +4308,7 @@ public class MainActivity extends Activity {
 
                 Runnable updateBanner = () -> {
                     int pos = focusedPos[0];
+                    currentFreePos[0] = pos;
                     if (pos < 0 || pos >= filtered.size()) {
                         bannerChannel.setText("No active channels in this view");
                         bannerSource.setText("");
@@ -4201,13 +4322,13 @@ public class MainActivity extends Activity {
                     loadChannelLogo(bannerLogo, ch[0], ch[3], 62);
                     Integer h = streamHealth.get(ch[2]);
                     if (h != null && h > 0) {
-                        bannerHealth.setText("● LIVE — Verified active • Press OK to play • Long-press OK for My List");
+                        bannerHealth.setText("● LIVE — Active • Hold OK, ▶ or ★ Options for My List");
                         bannerHealth.setTextColor(GREEN);
                     } else if (h != null && h < 0) {
-                        bannerHealth.setText("✕ OFFLINE — Stream unreachable • Long-press OK to re-check");
+                        bannerHealth.setText("✕ OFFLINE — Unreachable • Hold OK, ▶ or ★ Options to re-check");
                         bannerHealth.setTextColor(RED);
                     } else {
-                        bannerHealth.setText("Press OK to play • Long-press OK for Add to My List");
+                        bannerHealth.setText("Press OK to play • Hold OK, ▶ or ★ Options for My List");
                         bannerHealth.setTextColor(MUTED);
                     }
                 };
@@ -4405,17 +4526,7 @@ public class MainActivity extends Activity {
                     playDemo(ch[0], ch[2]);
                 });
 
-                attachTvListLongPressAndLeftNav(channelList, () -> {
-                    int catIdx = 0;
-                    for (int i = 0; i < categoryEntries.size(); i++) {
-                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
-                            catIdx = i;
-                            break;
-                        }
-                    }
-                    categoryList.setSelectionFromTop(catIdx, dp(140));
-                    categoryList.requestFocus();
-                }, position -> {
+                final java.util.function.IntConsumer openFreeOptions = position -> {
                     if (position < 0 || position >= filtered.size()) return;
                     String[] ch = filtered.get(position);
                     String chName = ch[0];
@@ -4450,7 +4561,20 @@ public class MainActivity extends Activity {
                             });
                         }
                     }, "CLOSE");
-                });
+                };
+                freeOptionsAction[0] = openFreeOptions;
+
+                attachTvListLongPressAndLeftNav(channelList, () -> {
+                    int catIdx = 0;
+                    for (int i = 0; i < categoryEntries.size(); i++) {
+                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                            catIdx = i;
+                            break;
+                        }
+                    }
+                    categoryList.setSelectionFromTop(catIdx, dp(140));
+                    categoryList.requestFocus();
+                }, () -> focusedPos[0], true, openFreeOptions);
 
                 categoryList.setOnKeyListener((v, keyCode, event) -> {
                     if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && !filtered.isEmpty()) {
@@ -5287,12 +5411,29 @@ public class MainActivity extends Activity {
 
     private void attachTvListLongPressAndLeftNav(ListView listView, Runnable onDpadLeft,
             java.util.function.IntConsumer onLongPressOk) {
+        attachTvListLongPressAndLeftNav(listView, onDpadLeft, null, false, onLongPressOk);
+    }
+
+    private void attachTvListLongPressAndLeftNav(ListView listView, Runnable onDpadLeft,
+            java.util.function.IntSupplier fallbackPos, boolean dpadRightOpensOptions,
+            java.util.function.IntConsumer onLongPressOk) {
+        listView.setLongClickable(true);
         final Handler lpHandler = new Handler(Looper.getMainLooper());
         final boolean[] lpTriggered = {false};
         final int[] lpTargetPos = {-1};
         final long[] lastPopupAt = {0L};
+        final java.util.function.IntSupplier resolvePos = () -> {
+            int sel = listView.getSelectedItemPosition();
+            if (sel >= 0 && sel < listView.getCount()) return sel;
+            if (fallbackPos != null) {
+                int fb = fallbackPos.getAsInt();
+                if (fb >= 0 && fb < listView.getCount()) return fb;
+            }
+            int first = listView.getFirstVisiblePosition();
+            return (first >= 0 && first < listView.getCount()) ? first : -1;
+        };
         final java.util.function.IntConsumer triggerSafe = pos -> {
-            if (pos < 0 || onLongPressOk == null) return;
+            if (pos < 0 || pos >= listView.getCount() || onLongPressOk == null) return;
             long now = SystemClock.elapsedRealtime();
             if (now - lastPopupAt[0] < 350L) return;
             lastPopupAt[0] = now;
@@ -5300,7 +5441,8 @@ public class MainActivity extends Activity {
         };
         final Runnable lpRunnable = () -> {
             int pos = lpTargetPos[0];
-            if (pos >= 0 && listView.hasFocus()) {
+            if (pos < 0) pos = resolvePos.getAsInt();
+            if (pos >= 0 && listView.isAttachedToWindow()) {
                 lpTriggered[0] = true;
                 listView.setPressed(false);
                 triggerSafe.accept(pos);
@@ -5320,28 +5462,45 @@ public class MainActivity extends Activity {
                 onDpadLeft.run();
                 return true;
             }
+            if (dpadRightOpensOptions && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    lpHandler.removeCallbacks(lpRunnable);
+                    lpTriggered[0] = false;
+                    int pos = resolvePos.getAsInt();
+                    if (pos >= 0) {
+                        triggerSafe.accept(pos);
+                        return true;
+                    }
+                }
+                return action == KeyEvent.ACTION_UP;
+            }
             boolean isOk = keyCode == KeyEvent.KEYCODE_DPAD_CENTER
                 || keyCode == KeyEvent.KEYCODE_ENTER
-                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || keyCode == KeyEvent.KEYCODE_BUTTON_A
+                || keyCode == KeyEvent.KEYCODE_BUTTON_SELECT;
             if (isOk) {
                 if (action == KeyEvent.ACTION_DOWN) {
-                    if (event.getRepeatCount() == 0) {
-                        lpTriggered[0] = false;
-                        lpTargetPos[0] = listView.getSelectedItemPosition();
+                    boolean isExplicitLongPress = (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0
+                        || event.isLongPress();
+                    if (isExplicitLongPress || (!lpTriggered[0] && event.getRepeatCount() >= 4)) {
                         lpHandler.removeCallbacks(lpRunnable);
-                        if (lpTargetPos[0] >= 0) {
-                            lpHandler.postDelayed(lpRunnable, 480L);
-                        }
-                        return false;
-                    }
-                    if (!lpTriggered[0] && ((event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0 || event.getRepeatCount() >= 4)) {
-                        lpHandler.removeCallbacks(lpRunnable);
-                        int pos = listView.getSelectedItemPosition();
+                        int pos = lpTargetPos[0] >= 0 ? lpTargetPos[0] : resolvePos.getAsInt();
                         if (pos >= 0) {
                             lpTriggered[0] = true;
                             listView.setPressed(false);
                             triggerSafe.accept(pos);
                         }
+                        return true;
+                    }
+                    if (event.getRepeatCount() == 0) {
+                        lpTriggered[0] = false;
+                        lpTargetPos[0] = resolvePos.getAsInt();
+                        lpHandler.removeCallbacks(lpRunnable);
+                        if (lpTargetPos[0] >= 0) {
+                            lpHandler.postDelayed(lpRunnable, 450L);
+                        }
+                        return false;
                     }
                     return lpTriggered[0];
                 } else if (action == KeyEvent.ACTION_UP) {
@@ -5353,9 +5512,12 @@ public class MainActivity extends Activity {
                 }
                 return false;
             }
-            if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_MENU && event.getRepeatCount() == 0) {
+            boolean isOptionsKey = keyCode == KeyEvent.KEYCODE_MENU
+                || keyCode == KeyEvent.KEYCODE_INFO
+                || keyCode == KeyEvent.KEYCODE_BOOKMARK;
+            if (action == KeyEvent.ACTION_DOWN && isOptionsKey && event.getRepeatCount() == 0) {
                 lpHandler.removeCallbacks(lpRunnable);
-                int pos = listView.getSelectedItemPosition();
+                int pos = resolvePos.getAsInt();
                 if (pos >= 0) {
                     triggerSafe.accept(pos);
                     return true;
@@ -5376,7 +5538,7 @@ public class MainActivity extends Activity {
             if (url != null && !url.isEmpty()) items.add(new String[]{name, "Saved favourite", url});
         }
         showCatalog("FAVOURITES", "My List",
-            items.isEmpty() ? "Nothing saved yet. Long-press OK on any channel to add it to My List." : items.size() + " saved channels • Live programmes update automatically",
+            items.isEmpty() ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel to save it." : items.size() + " saved channels • Live programmes update automatically",
             items.toArray(new String[0][]));
     }
 
@@ -5426,6 +5588,21 @@ public class MainActivity extends Activity {
         sp.topMargin = dp(4);
         bannerText.addView(subView, sp);
 
+        TextView optionsChip = text("★  Options", 12, WHITE, true);
+        optionsChip.setPadding(dp(12), dp(6), dp(12), dp(6));
+        optionsChip.setFocusable(true);
+        optionsChip.setClickable(true);
+        optionsChip.setBackground(round(PANEL_LIGHT, 6));
+        optionsChip.setOnFocusChangeListener((v, f) -> {
+            GradientDrawable bg = round(f ? RED : PANEL_LIGHT, 6);
+            if (f) bg.setStroke(dp(1), WHITE);
+            optionsChip.setBackground(bg);
+        });
+        optionsChip.setOnClickListener(v -> Toast.makeText(MainActivity.this, "No channels in this list yet", Toast.LENGTH_SHORT).show());
+        LinearLayout.LayoutParams ocp = params(-2, -2);
+        ocp.rightMargin = dp(8);
+        banner.addView(optionsChip, ocp);
+
         TextView sortChip = text(isSortDescending() ? "↕  Z-A" : "↕  A-Z", 12, WHITE, true);
         sortChip.setPadding(dp(12), dp(6), dp(12), dp(6));
         sortChip.setFocusable(true);
@@ -5457,7 +5634,7 @@ public class MainActivity extends Activity {
         contentPane.addView(headerDiv, params(-1, 1));
 
         if (listItems.isEmpty()) {
-            TextView empty = text("Nothing saved yet. Long-press OK on any channel to add it to My List.", 14, MUTED, false);
+            TextView empty = text("Nothing saved yet. Hold OK, ▶ or ★ Options on any channel to save it to My List.", 14, MUTED, false);
             empty.setPadding(dp(18), dp(20), dp(18), dp(20));
             contentPane.addView(empty, params(-1, -2));
             setContentView(root);
@@ -5600,15 +5777,24 @@ public class MainActivity extends Activity {
             });
         }
 
+        final int[] focusedCatalogPos = {0};
+        listView.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                focusedCatalogPos[0] = position;
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        });
+
         listView.setOnItemClickListener((parent, view, position, id) -> {
             if (position >= 0 && position < listItems.size()) {
+                focusedCatalogPos[0] = position;
                 catalogLastIndex = position;
                 String[] item = listItems.get(position);
                 playDemo(item[0], item[2]);
             }
         });
 
-        attachTvListLongPressAndLeftNav(listView, null, position -> {
+        final java.util.function.IntConsumer openCatalogOptions = position -> {
             if (position < 0 || position >= listItems.size()) return;
             String[] item = listItems.get(position);
             String name = item[0];
@@ -5632,7 +5818,7 @@ public class MainActivity extends Activity {
                     if (isFav && isFavouritesScreen) listItems.remove(position);
                     if (isFavouritesScreen) {
                         subView.setText(listItems.isEmpty()
-                            ? "Nothing saved yet. Long-press OK on any channel to add it to My List."
+                            ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel to save it to My List."
                             : listItems.size() + " saved channels • Live programmes update automatically");
                     }
                     adapter.notifyDataSetChanged();
@@ -5646,7 +5832,20 @@ public class MainActivity extends Activity {
                     loadProgrammeDetails(name, streamId);
                 }
             }, "CLOSE");
+        };
+
+        optionsChip.setOnClickListener(v -> {
+            if (listItems.isEmpty()) {
+                Toast.makeText(MainActivity.this, "No channels in this list yet", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int pos = listView.getSelectedItemPosition();
+            if (pos < 0) pos = focusedCatalogPos[0];
+            if (pos < 0 || pos >= listItems.size()) pos = Math.max(0, listView.getFirstVisiblePosition());
+            openCatalogOptions.accept(Math.min(pos, listItems.size() - 1));
         });
+
+        attachTvListLongPressAndLeftNav(listView, null, () -> focusedCatalogPos[0], true, openCatalogOptions);
 
         sortChip.setOnClickListener(v -> {
             boolean descending = !isSortDescending();
