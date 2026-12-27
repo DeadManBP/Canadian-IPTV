@@ -2103,6 +2103,350 @@ public class MainActivity extends Activity {
         return sort;
     }
 
+    private static final String VOD_SORT_LATEST = "latest_releases";
+    private static final String VOD_SORT_RECENTLY_ADDED = "recently_added";
+    private static final String VOD_SORT_POPULAR = "most_popular";
+    private static final String VOD_SORT_TOP_RATED = "top_rated";
+    private static final String VOD_SORT_AZ = "a_z";
+    private static final String VOD_SORT_ZA = "z_a";
+    private static final String VOD_SORT_DEFAULT = "provider_order";
+
+    private static final String[][] VOD_SORT_OPTIONS = {
+        {VOD_SORT_LATEST, "Latest Releases", "Latest"},
+        {VOD_SORT_RECENTLY_ADDED, "Recently Added", "Added"},
+        {VOD_SORT_POPULAR, "Most Popular", "Popular"},
+        {VOD_SORT_TOP_RATED, "Top Rated (★)", "Top ★"},
+        {VOD_SORT_AZ, "Title (A–Z)", "A–Z"},
+        {VOD_SORT_ZA, "Title (Z–A)", "Z–A"},
+        {VOD_SORT_DEFAULT, "Provider Order", "Default"}
+    };
+
+    private static final Pattern VOD_ISO_DATE = Pattern.compile("(\\d{4})[-/.](\\d{1,2})[-/.](\\d{1,2})");
+    private static final Pattern VOD_DMY_DATE = Pattern.compile("(\\d{1,2})[-/.](\\d{1,2})[-/.]((?:19|20)\\d{2})");
+    private static final Pattern VOD_BRACKET_YEAR = Pattern.compile("[(\\[]((?:19|20)\\d{2})[)\\]]");
+    private static final Pattern VOD_LOOSE_YEAR = Pattern.compile("(?:^|[^\\d])((?:19|20)\\d{2})(?:$|[^\\d])");
+    private static final Pattern VOD_FLOAT_NUM = Pattern.compile("(\\d+(?:[.,]\\d+)?)");
+
+    private static final class VodSortEntry {
+        final String[] raw;
+        final long addedTs;
+        final int releaseKey;
+        final int releaseYear;
+        final double rating10;
+        final double popularityScore;
+        final int providerOrder;
+        final long numericId;
+        final String normKey;
+        final String displaySubtitle;
+
+        VodSortEntry(String[] raw, long addedTs, int releaseKey, int releaseYear, double rating10,
+                double popularityScore, int providerOrder, long numericId, String normKey, String displaySubtitle) {
+            this.raw = raw;
+            this.addedTs = addedTs;
+            this.releaseKey = releaseKey;
+            this.releaseYear = releaseYear;
+            this.rating10 = rating10;
+            this.popularityScore = popularityScore;
+            this.providerOrder = providerOrder;
+            this.numericId = numericId;
+            this.normKey = normKey;
+            this.displaySubtitle = displaySubtitle;
+        }
+    }
+
+    private String loadVodSortMode(android.content.SharedPreferences prefs, boolean series) {
+        String key = series ? "series_sort_mode" : "movies_sort_mode";
+        String saved = prefs.getString(key, "");
+        for (String[] opt : VOD_SORT_OPTIONS) {
+            if (opt[0].equals(saved)) return saved;
+        }
+        return isSortDescending() ? VOD_SORT_ZA : VOD_SORT_AZ;
+    }
+
+    private void saveVodSortMode(android.content.SharedPreferences prefs, boolean series, String mode) {
+        prefs.edit().putString(series ? "series_sort_mode" : "movies_sort_mode", mode).apply();
+    }
+
+    private String vodSortLabel(String mode) {
+        for (String[] opt : VOD_SORT_OPTIONS) {
+            if (opt[0].equals(mode)) return opt[1];
+        }
+        return "Title (A–Z)";
+    }
+
+    private int vodSortIndex(String mode) {
+        for (int i = 0; i < VOD_SORT_OPTIONS.length; i++) {
+            if (VOD_SORT_OPTIONS[i][0].equals(mode)) return i;
+        }
+        return 4;
+    }
+
+    private static long parseUnixSecondsSafe(String raw) {
+        if (raw == null) return 0L;
+        String s = raw.trim();
+        if (s.isEmpty() || "null".equalsIgnoreCase(s)) return 0L;
+        try {
+            int dot = s.indexOf('.');
+            String whole = dot > 0 ? s.substring(0, dot) : s;
+            boolean allDigits = !whole.isEmpty();
+            for (int i = 0; i < whole.length(); i++) {
+                if (!Character.isDigit(whole.charAt(i))) { allDigits = false; break; }
+            }
+            if (allDigits) {
+                long v = Long.parseLong(whole);
+                if (v > 10_000_000_000L) v /= 1000L;
+                return Math.max(0L, v);
+            }
+        } catch (Exception ignored) { }
+        java.util.regex.Matcher m = VOD_ISO_DATE.matcher(s);
+        if (m.find()) {
+            try {
+                int y = Integer.parseInt(m.group(1));
+                int mo = Integer.parseInt(m.group(2));
+                int d = Integer.parseInt(m.group(3));
+                if (y >= 1970 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                    java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+                    cal.clear();
+                    cal.set(y, mo - 1, d, 12, 0, 0);
+                    return Math.max(0L, cal.getTimeInMillis() / 1000L);
+                }
+            } catch (Exception ignored) { }
+        }
+        return 0L;
+    }
+
+    private static long parseLongSafe(String raw, long fallback) {
+        if (raw == null) return fallback;
+        String s = raw.trim();
+        if (s.isEmpty()) return fallback;
+        try {
+            return Long.parseLong(s);
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static String normalizeRating10(String ratingRaw, String rating5Raw) {
+        double r = extractFirstDouble(ratingRaw);
+        if (r <= 0.0) {
+            double r5 = extractFirstDouble(rating5Raw);
+            if (r5 > 0.0) r = r5 * 2.0;
+        }
+        if (r <= 0.0) return "";
+        if (r > 10.0 && r <= 100.0) r /= 10.0;
+        if (r > 10.0) r = 10.0;
+        return String.format(Locale.US, "%.1f", r);
+    }
+
+    private static double extractFirstDouble(String raw) {
+        if (raw == null) return 0.0;
+        String s = raw.trim();
+        if (s.isEmpty() || "null".equalsIgnoreCase(s) || "n/a".equalsIgnoreCase(s)) return 0.0;
+        java.util.regex.Matcher m = VOD_FLOAT_NUM.matcher(s);
+        if (!m.find()) return 0.0;
+        try {
+            return Double.parseDouble(m.group(1).replace(',', '.'));
+        } catch (Exception e) {
+            return 0.0;
+        }
+    }
+
+    private static int[] extractReleaseKeyAndYear(String releaseDate, String title, int maxYear) {
+        if (releaseDate != null && !releaseDate.trim().isEmpty()) {
+            String rd = releaseDate.trim();
+            java.util.regex.Matcher iso = VOD_ISO_DATE.matcher(rd);
+            if (iso.find()) {
+                try {
+                    int y = Integer.parseInt(iso.group(1));
+                    int m = Integer.parseInt(iso.group(2));
+                    int d = Integer.parseInt(iso.group(3));
+                    if (y >= 1920 && y <= maxYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                        return new int[]{y * 10000 + m * 100 + d, y};
+                    }
+                } catch (Exception ignored) { }
+            }
+            java.util.regex.Matcher dmy = VOD_DMY_DATE.matcher(rd);
+            if (dmy.find()) {
+                try {
+                    int a = Integer.parseInt(dmy.group(1));
+                    int b = Integer.parseInt(dmy.group(2));
+                    int y = Integer.parseInt(dmy.group(3));
+                    int m = b > 12 ? a : b;
+                    int d = b > 12 ? b : a;
+                    if (y >= 1920 && y <= maxYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                        return new int[]{y * 10000 + m * 100 + d, y};
+                    }
+                } catch (Exception ignored) { }
+            }
+            java.util.regex.Matcher loose = VOD_LOOSE_YEAR.matcher(rd);
+            int foundYear = 0;
+            while (loose.find()) {
+                try {
+                    int y = Integer.parseInt(loose.group(1));
+                    if (y >= 1920 && y <= maxYear) foundYear = y;
+                } catch (Exception ignored) { }
+            }
+            if (foundYear > 0) return new int[]{foundYear * 10000, foundYear};
+        }
+        if (title != null && !title.isEmpty()) {
+            java.util.regex.Matcher br = VOD_BRACKET_YEAR.matcher(title);
+            int foundYear = 0;
+            while (br.find()) {
+                try {
+                    int y = Integer.parseInt(br.group(1));
+                    if (y >= 1920 && y <= maxYear) foundYear = y;
+                } catch (Exception ignored) { }
+            }
+            if (foundYear > 0) return new int[]{foundYear * 10000, foundYear};
+            java.util.regex.Matcher loose = VOD_LOOSE_YEAR.matcher(title);
+            while (loose.find()) {
+                try {
+                    int y = Integer.parseInt(loose.group(1));
+                    if (y >= 1920 && y <= maxYear) foundYear = y;
+                } catch (Exception ignored) { }
+            }
+            if (foundYear > 0) return new int[]{foundYear * 10000, foundYear};
+        }
+        return new int[]{0, 0};
+    }
+
+    private ArrayList<VodSortEntry> buildVodSortEntries(ArrayList<String[]> items,
+            LinkedHashMap<String, String> catNames, boolean series) {
+        int curYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR);
+        int maxYear = curYear + 2;
+        long[] parsedAdded = new long[items.size()];
+        long maxAdded = System.currentTimeMillis() / 1000L;
+        for (int i = 0; i < items.size(); i++) {
+            String[] it = items.get(i);
+            long ts = it.length > 6 ? parseUnixSecondsSafe(it[6]) : 0L;
+            parsedAdded[i] = ts;
+            if (ts > maxAdded) maxAdded = ts;
+        }
+        java.text.SimpleDateFormat thisYearFmt = new java.text.SimpleDateFormat("MMM d", Locale.US);
+        java.text.SimpleDateFormat oldYearFmt = new java.text.SimpleDateFormat("MMM d, yyyy", Locale.US);
+        java.util.Calendar calTmp = java.util.Calendar.getInstance();
+
+        ArrayList<VodSortEntry> entries = new ArrayList<>(items.size());
+        for (int i = 0; i < items.size(); i++) {
+            String[] it = items.get(i);
+            String title = it[0];
+            String catId = it[1];
+            String idStr = it.length > 5 ? it[5] : (series ? it[2] : "");
+            String relStr = it.length > 7 ? it[7] : "";
+            String ratingStr = it.length > 8 ? it[8] : "";
+            String orderStr = it.length > 9 ? it[9] : "";
+            String genreStr = it.length > 10 ? it[10] : "";
+
+            long addedTs = parsedAdded[i];
+            int[] rel = extractReleaseKeyAndYear(relStr, title, maxYear);
+            int relKey = rel[0];
+            int relYear = rel[1];
+            double rating10 = extractFirstDouble(ratingStr);
+            if (rating10 > 10.0 && rating10 <= 100.0) rating10 /= 10.0;
+            if (rating10 > 10.0) rating10 = 10.0;
+
+            double recencyBoost = 0.0;
+            if (relYear >= curYear - 1) recencyBoost = 14.0;
+            else if (relYear >= curYear - 3) recencyBoost = 10.0;
+            else if (relYear >= curYear - 7) recencyBoost = 6.0;
+            else if (relYear >= 2000) recencyBoost = 2.0;
+
+            double addedBoost = 0.0;
+            if (addedTs > 946684800L) {
+                long ageDays = Math.max(0L, (maxAdded - addedTs) / 86400L);
+                if (ageDays <= 45L) addedBoost = 5.0;
+                else if (ageDays <= 180L) addedBoost = 3.0;
+                else if (ageDays <= 365L) addedBoost = 1.0;
+            }
+            double popularity = (rating10 > 0.0 ? (rating10 * 10.0) : -1000.0) + recencyBoost + addedBoost;
+
+            int order = (int) parseLongSafe(orderStr, i + 1);
+            if (order <= 0) order = i + 1;
+            long numericId = parseLongSafe(idStr, i + 1);
+
+            String catDisplay = catId.isEmpty() ? "" : catNames.getOrDefault(catId, "");
+            if (catDisplay.isEmpty()) {
+                catDisplay = !genreStr.isEmpty() ? genreStr
+                    : (catId.isEmpty() ? (series ? "TV Show" : "Movie") : ("Group " + catId));
+            }
+            StringBuilder sub = new StringBuilder(catDisplay);
+            if (rating10 > 0.0) {
+                sub.append("  •  ★ ").append(String.format(Locale.US, "%.1f", rating10));
+            }
+            if (relYear > 0 && !title.contains(String.valueOf(relYear))) {
+                sub.append("  •  ").append(relYear);
+            }
+            if (addedTs > 946684800L) {
+                java.util.Date dt = new java.util.Date(addedTs * 1000L);
+                calTmp.setTime(dt);
+                int addedYear = calTmp.get(java.util.Calendar.YEAR);
+                sub.append("  •  Added ").append(addedYear == curYear ? thisYearFmt.format(dt) : oldYearFmt.format(dt));
+            }
+
+            entries.add(new VodSortEntry(
+                it, addedTs, relKey, relYear, rating10, popularity, order, numericId,
+                channelSortKey(title), sub.toString()
+            ));
+        }
+        return entries;
+    }
+
+    private void sortVodEntries(ArrayList<VodSortEntry> list, String mode) {
+        if (VOD_SORT_LATEST.equals(mode)) {
+            list.sort((a, b) -> {
+                int c = Integer.compare(b.releaseKey, a.releaseKey);
+                if (c != 0) return c;
+                c = Long.compare(b.addedTs, a.addedTs);
+                if (c != 0) return c;
+                c = Long.compare(b.numericId, a.numericId);
+                if (c != 0) return c;
+                return compareNormalizedKeys(a.normKey, b.normKey);
+            });
+        } else if (VOD_SORT_RECENTLY_ADDED.equals(mode)) {
+            list.sort((a, b) -> {
+                int c = Long.compare(b.addedTs, a.addedTs);
+                if (c != 0) return c;
+                c = Long.compare(b.numericId, a.numericId);
+                if (c != 0) return c;
+                c = Integer.compare(b.releaseKey, a.releaseKey);
+                if (c != 0) return c;
+                return compareNormalizedKeys(a.normKey, b.normKey);
+            });
+        } else if (VOD_SORT_POPULAR.equals(mode)) {
+            list.sort((a, b) -> {
+                int c = Double.compare(b.popularityScore, a.popularityScore);
+                if (c != 0) return c;
+                c = Double.compare(b.rating10, a.rating10);
+                if (c != 0) return c;
+                c = Integer.compare(b.releaseKey, a.releaseKey);
+                if (c != 0) return c;
+                c = Long.compare(b.addedTs, a.addedTs);
+                if (c != 0) return c;
+                return Integer.compare(a.providerOrder, b.providerOrder);
+            });
+        } else if (VOD_SORT_TOP_RATED.equals(mode)) {
+            list.sort((a, b) -> {
+                int c = Double.compare(b.rating10, a.rating10);
+                if (c != 0) return c;
+                c = Integer.compare(b.releaseKey, a.releaseKey);
+                if (c != 0) return c;
+                c = Long.compare(b.addedTs, a.addedTs);
+                if (c != 0) return c;
+                return compareNormalizedKeys(a.normKey, b.normKey);
+            });
+        } else if (VOD_SORT_ZA.equals(mode)) {
+            list.sort((a, b) -> compareNormalizedKeys(b.normKey, a.normKey));
+        } else if (VOD_SORT_DEFAULT.equals(mode)) {
+            list.sort((a, b) -> {
+                int c = Integer.compare(a.providerOrder, b.providerOrder);
+                if (c != 0) return c;
+                return Long.compare(a.numericId, b.numericId);
+            });
+        } else {
+            list.sort((a, b) -> compareNormalizedKeys(a.normKey, b.normKey));
+        }
+    }
+
     private static class CategoryRowHolder {
         TextView title;
         TextView count;
@@ -3568,7 +3912,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void addPageHeader(LinearLayout page, String section, String heading, String subtitle) {
+    private TextView addPageHeader(LinearLayout page, String section, String heading, String subtitle) {
         TextView top = text(section, 13, MUTED, true);
         top.setLetterSpacing(0.16f);
         page.addView(top);
@@ -3580,6 +3924,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sp = params(-1, -2);
         sp.topMargin = dp(5);
         page.addView(sub, sp);
+        return sub;
     }
 
     private boolean lastOpenedFreeTv = false;
@@ -4728,6 +5073,68 @@ public class MainActivity extends Activity {
         loadProviderCatalog(true);
     }
 
+    private java.io.File mediaCategoryCacheFile(boolean series) {
+        String type = series ? "series_cats" : "movies_cats";
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest((providerServer + "|" + providerUser + "|" + type).getBytes(StandardCharsets.UTF_8));
+            StringBuilder key = new StringBuilder(); for (byte b : digest) key.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            return new java.io.File(getFilesDir(), type + "_" + key + ".json");
+        } catch (Exception e) { return new java.io.File(getFilesDir(), type + ".json"); }
+    }
+
+    private boolean writeMediaCategoryCache(LinkedHashMap<String, String> cats, boolean series) {
+        java.io.File target = mediaCategoryCacheFile(series);
+        java.io.File temp = new java.io.File(target.getParentFile(), target.getName() + ".tmp");
+        try {
+            try (JsonWriter writer = new JsonWriter(new java.io.BufferedWriter(new java.io.FileWriter(temp)))) {
+                writer.beginArray();
+                for (java.util.Map.Entry<String, String> entry : cats.entrySet()) {
+                    writer.beginObject();
+                    writer.name("id").value(entry.getKey());
+                    writer.name("name").value(entry.getValue());
+                    writer.endObject();
+                }
+                writer.endArray();
+                writer.flush();
+            }
+            if (target.exists() && !target.delete()) return false;
+            return temp.renameTo(target);
+        } catch (Exception ignored) {
+            if (temp.exists()) temp.delete();
+            return false;
+        }
+    }
+
+    private boolean readMediaCategoryCache(LinkedHashMap<String, String> cats, boolean series) {
+        java.io.File file = mediaCategoryCacheFile(series);
+        if (!file.exists()) return false;
+        try (JsonReader reader = new JsonReader(new java.io.BufferedReader(new java.io.FileReader(file)))) {
+            reader.setLenient(true);
+            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                    String id = "";
+                    String name = "";
+                    reader.beginObject();
+                    while (reader.hasNext()) {
+                        String key = reader.nextName();
+                        if ("id".equals(key)) id = readJsonScalar(reader);
+                        else if ("name".equals(key)) name = readJsonScalar(reader);
+                        else reader.skipValue();
+                    }
+                    reader.endObject();
+                    if (!id.isEmpty() && !name.isEmpty()) cats.put(id, name);
+                }
+                reader.endArray();
+            }
+            return true;
+        } catch (Exception e) {
+            cats.clear();
+            return false;
+        }
+    }
+
     private java.io.File mediaCatalogCacheFile(boolean series) {
         String type = series ? "series" : "movies";
         try {
@@ -4750,6 +5157,11 @@ public class MainActivity extends Activity {
                     writer.name("logo").value(item[3]);
                     writer.name("extension").value(item[4]);
                     writer.name("id").value(item.length > 5 ? item[5] : (series ? item[2] : ""));
+                    if (item.length > 6 && !item[6].isEmpty()) writer.name("added").value(item[6]);
+                    if (item.length > 7 && !item[7].isEmpty()) writer.name("releaseDate").value(item[7]);
+                    if (item.length > 8 && !item[8].isEmpty()) writer.name("rating").value(item[8]);
+                    if (item.length > 9 && !item[9].isEmpty()) writer.name("order").value(item[9]);
+                    if (item.length > 10 && !item[10].isEmpty()) writer.name("genre").value(item[10]);
                     writer.endObject();
                 }
                 writer.endArray();
@@ -4777,6 +5189,11 @@ public class MainActivity extends Activity {
                     String category = "";
                     String logo = "";
                     String ext = "mp4";
+                    String added = "";
+                    String releaseDate = "";
+                    String rating = "";
+                    String orderStr = "";
+                    String genre = "";
                     reader.beginObject();
                     while (reader.hasNext()) {
                         String key = reader.nextName();
@@ -4789,12 +5206,17 @@ public class MainActivity extends Activity {
                         else if ("extension".equals(key)) {
                             String val = readJsonScalar(reader);
                             if (!val.isEmpty()) ext = val;
-                        } else reader.skipValue();
+                        } else if ("added".equals(key)) added = readJsonScalar(reader);
+                        else if ("releaseDate".equals(key)) releaseDate = readJsonScalar(reader);
+                        else if ("rating".equals(key)) rating = readJsonScalar(reader);
+                        else if ("order".equals(key)) orderStr = readJsonScalar(reader);
+                        else if ("genre".equals(key)) genre = readJsonScalar(reader);
+                        else reader.skipValue();
                     }
                     reader.endObject();
                     if (id.isEmpty()) continue;
                     String url = series ? id : moviePrefix + id + "." + ext;
-                    items.add(new String[]{name, category, url, logo, ext, id});
+                    items.add(new String[]{name, category, url, logo, ext, id, added, releaseDate, rating, orderStr, genre});
                 }
                 reader.endArray();
             }
@@ -4815,105 +5237,404 @@ public class MainActivity extends Activity {
         page.addView(status, sp);
         setContentView(root);
         focusFirst(root);
+        final android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        final boolean hideAdult = prefs.getBoolean("hide_adult_groups", false);
+        final boolean stripPrefixes = prefs.getBoolean("strip_group_prefixes", false);
+
         playlistExecutor.execute(() -> {
+            final int catalogSchemaVersion = 2;
             ArrayList<String[]> items = new ArrayList<>();
+            LinkedHashMap<String, String> rawCatNames = new LinkedHashMap<>();
             String problem = null;
-            try {
-                String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
-                String action = series ? "get_series" : "get_vod_streams";
-                long savedAt = getSharedPreferences("canadian_iptv", MODE_PRIVATE).getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
-                boolean hasSavedCache = readMediaCatalogCache(items, series);
-                // Use the saved catalogue immediately on every launch. A zero timestamp means
-                // the user explicitly requested a manual refresh in Settings.
-                boolean loadedFromCache = hasSavedCache && savedAt > 0L;
-                if (!loadedFromCache) {
-                    String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
-                    HttpURLConnection conn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + action);
-                    try (JsonReader reader = new JsonReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                        reader.setLenient(true);
-                        if (reader.peek() == JsonToken.BEGIN_ARRAY) {
-                            reader.beginArray();
-                            while (reader.hasNext()) {
-                                if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
-                                String id = "";
-                                String name = series ? "Unnamed series" : "Unnamed movie";
-                                String category = "";
-                                String logo = "";
-                                String ext = "mp4";
-                                reader.beginObject();
-                                while (reader.hasNext()) {
-                                    String key = reader.nextName();
-                                    if ((series ? "series_id" : "stream_id").equals(key)) id = readJsonScalar(reader);
-                                    else if ("name".equals(key)) {
-                                        String val = readJsonScalar(reader);
-                                        if (!val.isEmpty()) name = val;
-                                    } else if ("category_id".equals(key)) category = readJsonScalar(reader);
-                                    else if ((series ? "cover" : "stream_icon").equals(key)) logo = readJsonScalar(reader);
-                                    else if ("container_extension".equals(key)) {
-                                        String val = readJsonScalar(reader);
-                                        if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
-                                    } else reader.skipValue();
+            if (providerServer.isEmpty()) {
+                problem = "Connect an Xtream Codes account in Sources to browse " + section.toLowerCase(Locale.ROOT) + ".";
+            } else {
+                try {
+                    String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
+                    String action = series ? "get_series" : "get_vod_streams";
+                    String catAction = series ? "get_series_categories" : "get_vod_categories";
+                    long savedAt = prefs.getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
+                    int cachedSchema = prefs.getInt(series ? "series_catalog_schema" : "movies_catalog_schema", 1);
+                    boolean canUseCache = savedAt > 0L && cachedSchema >= catalogSchemaVersion
+                        && readMediaCategoryCache(rawCatNames, series)
+                        && readMediaCatalogCache(items, series);
+                    if (!canUseCache) {
+                        items.clear();
+                        rawCatNames.clear();
+                        try {
+                            HttpURLConnection catConn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + catAction);
+                            try (JsonReader catReader = new JsonReader(new InputStreamReader(catConn.getInputStream(), StandardCharsets.UTF_8))) {
+                                catReader.setLenient(true);
+                                if (catReader.peek() == JsonToken.BEGIN_ARRAY) {
+                                    catReader.beginArray();
+                                    while (catReader.hasNext()) {
+                                        if (catReader.peek() != JsonToken.BEGIN_OBJECT) { catReader.skipValue(); continue; }
+                                        String cid = "";
+                                        String cname = "";
+                                        catReader.beginObject();
+                                        while (catReader.hasNext()) {
+                                            String key = catReader.nextName();
+                                            if ("category_id".equals(key)) cid = readJsonScalar(catReader);
+                                            else if ("category_name".equals(key)) cname = readJsonScalar(catReader);
+                                            else catReader.skipValue();
+                                        }
+                                        catReader.endObject();
+                                        if (!cid.isEmpty() && !cname.isEmpty()) rawCatNames.put(cid, cname);
+                                    }
+                                    catReader.endArray();
                                 }
-                                reader.endObject();
-                                if (id.isEmpty()) continue;
-                                String url = series ? id : moviePrefix + id + "." + ext;
-                                items.add(new String[]{name, category, url, logo, ext, id});
+                            } finally {
+                                catConn.disconnect();
                             }
-                            reader.endArray();
+                        } catch (Exception ignored) { }
+                        writeMediaCategoryCache(rawCatNames, series);
+
+                        String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
+                        HttpURLConnection conn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + action);
+                        try (JsonReader reader = new JsonReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            reader.setLenient(true);
+                            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                                reader.beginArray();
+                                int seqIdx = 0;
+                                while (reader.hasNext()) {
+                                    if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                                    seqIdx++;
+                                    String id = "";
+                                    String name = series ? "Unnamed series" : "Unnamed movie";
+                                    String category = "";
+                                    String logo = "";
+                                    String ext = "mp4";
+                                    String addedRaw = "";
+                                    String lastModRaw = "";
+                                    String releaseDate = "";
+                                    String ratingRaw = "";
+                                    String rating5Raw = "";
+                                    String numStr = "";
+                                    String genre = "";
+                                    reader.beginObject();
+                                    while (reader.hasNext()) {
+                                        String key = reader.nextName();
+                                        if ((series ? "series_id" : "stream_id").equals(key)) id = readJsonScalar(reader);
+                                        else if ("name".equals(key)) {
+                                            String val = readJsonScalar(reader);
+                                            if (!val.isEmpty()) name = val;
+                                        } else if ("category_id".equals(key)) category = readJsonScalar(reader);
+                                        else if ((series ? "cover" : "stream_icon").equals(key)) logo = readJsonScalar(reader);
+                                        else if (logo.isEmpty() && ("movie_image".equals(key) || "cover".equals(key))) logo = readJsonScalar(reader);
+                                        else if ("container_extension".equals(key)) {
+                                            String val = readJsonScalar(reader);
+                                            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
+                                        } else if ("added".equals(key)) addedRaw = readJsonScalar(reader);
+                                        else if ("last_modified".equals(key)) lastModRaw = readJsonScalar(reader);
+                                        else if ("releaseDate".equals(key) || "release_date".equals(key) || "releasedate".equals(key) || ("year".equals(key) && releaseDate.isEmpty())) {
+                                            String val = readJsonScalar(reader);
+                                            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) releaseDate = val;
+                                        } else if ("rating".equals(key)) ratingRaw = readJsonScalar(reader);
+                                        else if ("rating_5based".equals(key)) rating5Raw = readJsonScalar(reader);
+                                        else if ("num".equals(key)) numStr = readJsonScalar(reader);
+                                        else if ("genre".equals(key)) genre = readJsonScalar(reader);
+                                        else reader.skipValue();
+                                    }
+                                    reader.endObject();
+                                    if (id.isEmpty()) continue;
+                                    String url = series ? id : moviePrefix + id + "." + ext;
+                                    String addedTs = series ? (!lastModRaw.isEmpty() ? lastModRaw : addedRaw) : (!addedRaw.isEmpty() ? addedRaw : lastModRaw);
+                                    String rating10 = normalizeRating10(ratingRaw, rating5Raw);
+                                    String orderStr = numStr.isEmpty() ? String.valueOf(seqIdx) : numStr;
+                                    items.add(new String[]{name, category, url, logo, ext, id, addedTs, releaseDate, rating10, orderStr, genre});
+                                }
+                                reader.endArray();
+                            }
+                        } finally {
+                            conn.disconnect();
                         }
-                    } finally {
-                        conn.disconnect();
+                        if (writeMediaCatalogCache(items, series)) {
+                            prefs.edit()
+                                .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis())
+                                .putInt(series ? "series_catalog_schema" : "movies_catalog_schema", catalogSchemaVersion)
+                                .apply();
+                        }
                     }
-                    if (writeMediaCatalogCache(items, series)) {
-                        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                            .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis()).apply();
+                } catch (Exception e) {
+                    if (items.isEmpty()) {
+                        readMediaCategoryCache(rawCatNames, series);
+                        readMediaCatalogCache(items, series);
                     }
+                    if (items.isEmpty()) problem = safeError(e);
                 }
-            } catch (Exception e) {
-                problem = safeError(e);
             }
-            if (problem == null) items.sort((a, b) -> compareForSort(a[0], b[0]));
+
+            LinkedHashMap<String, String> cleanCatNames = new LinkedHashMap<>();
+            for (java.util.Map.Entry<String, String> ce : rawCatNames.entrySet()) {
+                if (hideAdult && PlaylistStore.isAdultGroup(ce.getValue())) continue;
+                String cname = stripPrefixes ? PlaylistStore.stripGroupPrefix(ce.getValue()) : ce.getValue();
+                cleanCatNames.put(ce.getKey(), cname);
+            }
+            ArrayList<String[]> visibleItems = items;
+            if (hideAdult && !rawCatNames.isEmpty()) {
+                visibleItems = new ArrayList<>(items.size());
+                for (String[] it : items) {
+                    String rawGroup = rawCatNames.getOrDefault(it[1], "");
+                    if (!rawGroup.isEmpty() && PlaylistStore.isAdultGroup(rawGroup)) continue;
+                    visibleItems.add(it);
+                }
+            }
+
+            final ArrayList<VodSortEntry> allEntries = buildVodSortEntries(visibleItems, cleanCatNames, series);
+            final LinkedHashMap<String, Integer> catCounts = new LinkedHashMap<>();
+            int favCount = 0;
+            for (VodSortEntry e : allEntries) {
+                if (favourites.contains(e.raw[0])) favCount++;
+                String cid = e.raw[1];
+                if (!cid.isEmpty()) {
+                    catCounts.put(cid, catCounts.getOrDefault(cid, 0) + 1);
+                }
+            }
+            final ArrayList<String> catMenuIds = new ArrayList<>();
+            final ArrayList<String> catMenuLabels = new ArrayList<>();
+            final ArrayList<String> catShortLabels = new ArrayList<>();
+            catMenuIds.add("");
+            catMenuLabels.add("All Categories (" + allEntries.size() + ")");
+            catShortLabels.add("All Categories");
+            catMenuIds.add("__FAV__");
+            catMenuLabels.add("★ My List (" + favCount + ")");
+            catShortLabels.add("★ My List");
+            for (java.util.Map.Entry<String, String> ce : cleanCatNames.entrySet()) {
+                int cnt = catCounts.getOrDefault(ce.getKey(), 0);
+                if (cnt > 0) {
+                    catMenuIds.add(ce.getKey());
+                    catMenuLabels.add(ce.getValue() + " (" + cnt + ")");
+                    catShortLabels.add(ce.getValue());
+                }
+            }
+            for (java.util.Map.Entry<String, Integer> ce : catCounts.entrySet()) {
+                if (!cleanCatNames.containsKey(ce.getKey()) && ce.getValue() > 0) {
+                    catMenuIds.add(ce.getKey());
+                    String fallbackLabel = "Group " + ce.getKey();
+                    catMenuLabels.add(fallbackLabel + " (" + ce.getValue() + ")");
+                    catShortLabels.add(fallbackLabel);
+                }
+            }
+
+            String initSort = loadVodSortMode(prefs, series);
+            String savedCat = prefs.getString(series ? "series_selected_cat" : "movies_selected_cat", "");
+            String initCat = catMenuIds.contains(savedCat) ? savedCat : "";
+
+            ArrayList<VodSortEntry> initialFiltered = new ArrayList<>(allEntries.size());
+            for (VodSortEntry e : allEntries) {
+                if ("__FAV__".equals(initCat)) {
+                    if (favourites.contains(e.raw[0])) initialFiltered.add(e);
+                } else if (initCat.isEmpty() || initCat.equals(e.raw[1])) {
+                    initialFiltered.add(e);
+                }
+            }
+            sortVodEntries(initialFiltered, initSort);
+            final ArrayList<String[]> initialDisplay = new ArrayList<>(initialFiltered.size());
+            for (VodSortEntry e : initialFiltered) {
+                initialDisplay.add(new String[]{e.raw[0], e.displaySubtitle, e.raw[2], e.raw[3]});
+            }
+
             final String error = problem;
+            final String startSort = initSort;
+            final String startCat = initCat;
             runOnUiThread(() -> {
                 if (isFinishing() || page.getParent() == null) return;
                 page.removeView(status);
                 if (error != null) {
-                    status.setText("Could not load " + section.toLowerCase() + ": " + error);
+                    status.setText("Could not load " + section.toLowerCase(Locale.ROOT) + ": " + error);
                     page.addView(status, sp);
                     return;
                 }
-                if (items.isEmpty()) {
-                    status.setText("Your provider returned no " + section.toLowerCase() + ".");
+                if (allEntries.isEmpty()) {
+                    status.setText("Your provider returned no " + section.toLowerCase(Locale.ROOT) + ".");
                     page.addView(status, sp);
                     return;
                 }
-                addPageHeader(page, section, series ? "Your series library" : "Your movie library",
-                    items.size() + " titles loaded from your provider.");
 
-                final ArrayList<String[]> displayItems = new ArrayList<>(items.size());
-                for (String[] item : items) {
-                    String category = item[1].isEmpty() ? "Provider catalogue" : "Category ID: " + item[1];
-                    displayItems.add(new String[]{item[0], category, item[2], item[3]});
-                }
+                final String[] currentSort = {startSort};
+                final String[] currentCat = {startCat};
+                final java.util.concurrent.atomic.AtomicInteger sortGen = new java.util.concurrent.atomic.AtomicInteger(0);
 
+                final TextView subTitleView = addPageHeader(page, section, series ? "Your series library" : "Your movie library", "");
+                subTitleView.setSingleLine(true);
+                subTitleView.setEllipsize(TextUtils.TruncateAt.END);
+
+                // Row 1: Primary Sort Picker + Category Filter
+                LinearLayout primaryControls = new LinearLayout(this);
+                primaryControls.setOrientation(LinearLayout.HORIZONTAL);
+                primaryControls.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams pcp = params(-1, -2);
+                pcp.topMargin = dp(10);
+                page.addView(primaryControls, pcp);
+
+                TextView sortMenuBtn = text("", 12, WHITE, true);
+                sortMenuBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+                sortMenuBtn.setSingleLine(true);
+                sortMenuBtn.setEllipsize(TextUtils.TruncateAt.END);
+                sortMenuBtn.setFocusable(true);
+                sortMenuBtn.setClickable(true);
+                sortMenuBtn.setBackground(round(PANEL_LIGHT, 8));
+                sortMenuBtn.setOnFocusChangeListener((v, f) -> {
+                    GradientDrawable bg = round(f ? RED : PANEL_LIGHT, 8);
+                    bg.setStroke(dp(1), f ? WHITE : RED);
+                    sortMenuBtn.setBackground(bg);
+                });
+                primaryControls.addView(sortMenuBtn, params(-2, -2));
+
+                TextView catMenuBtn = text("", 12, WHITE, true);
+                catMenuBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+                catMenuBtn.setSingleLine(true);
+                catMenuBtn.setEllipsize(TextUtils.TruncateAt.END);
+                catMenuBtn.setMaxWidth(dp(230));
+                catMenuBtn.setFocusable(true);
+                catMenuBtn.setClickable(true);
+                catMenuBtn.setBackground(round(PANEL_LIGHT, 8));
+                catMenuBtn.setOnFocusChangeListener((v, f) -> {
+                    boolean active = !currentCat[0].isEmpty();
+                    GradientDrawable bg = round(f ? RED : (active ? RED_DARK : PANEL_LIGHT), 8);
+                    bg.setStroke(dp(1), f ? WHITE : (active ? RED : DIVIDER));
+                    catMenuBtn.setBackground(bg);
+                });
+                LinearLayout.LayoutParams cmp = params(-2, -2);
+                cmp.leftMargin = dp(8);
+                primaryControls.addView(catMenuBtn, cmp);
+
+                // Row 2: 1-Click Quick Sort Chips
+                LinearLayout quickSortRow = new LinearLayout(this);
+                quickSortRow.setOrientation(LinearLayout.HORIZONTAL);
+                quickSortRow.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams qrp = params(-1, -2);
+                qrp.topMargin = dp(7);
+                page.addView(quickSortRow, qrp);
+
+                final String[][] quickPillsSpec = {
+                    {VOD_SORT_LATEST, "Latest"},
+                    {VOD_SORT_POPULAR, "Popular"},
+                    {VOD_SORT_RECENTLY_ADDED, "Added"},
+                    {VOD_SORT_TOP_RATED, "Top ★"},
+                    {VOD_SORT_AZ, "A–Z"},
+                    {VOD_SORT_ZA, "Z–A"}
+                };
+                final ArrayList<TextView> quickChips = new ArrayList<>();
+                final Runnable syncControlsUi = () -> {
+                    sortMenuBtn.setText("↕  Sort: " + vodSortLabel(currentSort[0]) + " ▾");
+                    int cIdx = Math.max(0, catMenuIds.indexOf(currentCat[0]));
+                    String shortCat = catShortLabels.get(cIdx);
+                    catMenuBtn.setText("☰  " + shortCat + " ▾");
+                    if (!catMenuBtn.hasFocus()) {
+                        boolean catActive = !currentCat[0].isEmpty();
+                        GradientDrawable cBg = round(catActive ? RED_DARK : PANEL_LIGHT, 8);
+                        cBg.setStroke(dp(1), catActive ? RED : DIVIDER);
+                        catMenuBtn.setBackground(cBg);
+                    }
+                    for (int qi = 0; qi < quickChips.size(); qi++) {
+                        TextView chip = quickChips.get(qi);
+                        boolean active = quickPillsSpec[qi][0].equals(currentSort[0]);
+                        if (!chip.hasFocus()) {
+                            GradientDrawable qBg = round(active ? RED_DARK : PANEL_LIGHT, 7);
+                            qBg.setStroke(dp(1), active ? RED : DIVIDER);
+                            chip.setBackground(qBg);
+                        }
+                        chip.setTextColor(active || chip.hasFocus() ? WHITE : MUTED);
+                    }
+                };
+
+                final ArrayList<String[]> displayItems = new ArrayList<>(initialDisplay);
                 final MediaListAdapter adapter = new MediaListAdapter(displayItems, false, series,
                     series ? (item, btn) -> {
                         lastOpenedSeriesId = item[2];
                         loadSeriesEpisodes(item[0], item[2]);
                     } : null);
 
-                addSortControl(page, () -> {
-                    playlistExecutor.execute(() -> {
-                        displayItems.sort((a, b) -> compareForSort(a[0], b[0]));
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && page.getParent() != null) adapter.notifyDataSetChanged();
-                        });
-                    });
-                });
-
                 ListView listView = createChannelListView();
                 LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, 0, 1f);
                 listParams.topMargin = dp(8);
+
+                final Runnable updateSubtitle = () -> {
+                    int cIdx = Math.max(0, catMenuIds.indexOf(currentCat[0]));
+                    String scope = cIdx == 0 ? "" : (" • " + catShortLabels.get(cIdx));
+                    subTitleView.setText(displayItems.size() + " of " + allEntries.size() + " titles • " + vodSortLabel(currentSort[0]) + scope);
+                };
+
+                final java.util.function.BiConsumer<String, String> applyCatalogSortAndFilter = (newSort, newCat) -> {
+                    currentSort[0] = newSort;
+                    currentCat[0] = newCat;
+                    saveVodSortMode(prefs, series, newSort);
+                    prefs.edit().putString(series ? "series_selected_cat" : "movies_selected_cat", newCat).apply();
+                    syncControlsUi.run();
+                    subTitleView.setText("Sorting " + (series ? "TV shows" : "movies") + " by " + vodSortLabel(newSort) + "…");
+                    final int gen = sortGen.incrementAndGet();
+                    playlistExecutor.execute(() -> {
+                        ArrayList<VodSortEntry> filtered = new ArrayList<>();
+                        for (VodSortEntry e : allEntries) {
+                            if ("__FAV__".equals(newCat)) {
+                                if (favourites.contains(e.raw[0])) filtered.add(e);
+                            } else if (newCat.isEmpty() || newCat.equals(e.raw[1])) {
+                                filtered.add(e);
+                            }
+                        }
+                        sortVodEntries(filtered, newSort);
+                        ArrayList<String[]> nextDisplay = new ArrayList<>(filtered.size());
+                        for (VodSortEntry e : filtered) {
+                            nextDisplay.add(new String[]{e.raw[0], e.displaySubtitle, e.raw[2], e.raw[3]});
+                        }
+                        runOnUiThread(() -> {
+                            if (isFinishing() || page.getParent() == null || sortGen.get() != gen) return;
+                            displayItems.clear();
+                            displayItems.addAll(nextDisplay);
+                            adapter.notifyDataSetChanged();
+                            updateSubtitle.run();
+                            if (!displayItems.isEmpty()) {
+                                listView.setSelectionFromTop(0, 0);
+                            }
+                        });
+                    });
+                };
+
+                for (int qi = 0; qi < quickPillsSpec.length; qi++) {
+                    final String modeKey = quickPillsSpec[qi][0];
+                    final TextView chip = text(quickPillsSpec[qi][1], 11, WHITE, true);
+                    chip.setPadding(dp(11), dp(5), dp(11), dp(5));
+                    chip.setSingleLine(true);
+                    chip.setFocusable(true);
+                    chip.setClickable(true);
+                    chip.setOnFocusChangeListener((v, f) -> {
+                        boolean active = modeKey.equals(currentSort[0]);
+                        GradientDrawable bg = round(f ? RED : (active ? RED_DARK : PANEL_LIGHT), 7);
+                        bg.setStroke(dp(1), f ? WHITE : (active ? RED : DIVIDER));
+                        chip.setBackground(bg);
+                        chip.setTextColor(f || active ? WHITE : MUTED);
+                    });
+                    chip.setOnClickListener(v -> {
+                        if (!modeKey.equals(currentSort[0])) {
+                            applyCatalogSortAndFilter.accept(modeKey, currentCat[0]);
+                        }
+                    });
+                    LinearLayout.LayoutParams qcp = params(-2, -2);
+                    if (qi > 0) qcp.leftMargin = dp(6);
+                    quickSortRow.addView(chip, qcp);
+                    quickChips.add(chip);
+                }
+
+                sortMenuBtn.setOnClickListener(v -> {
+                    String[] sortLabels = new String[VOD_SORT_OPTIONS.length];
+                    for (int i = 0; i < VOD_SORT_OPTIONS.length; i++) sortLabels[i] = VOD_SORT_OPTIONS[i][1];
+                    ThemeDialogs.showMenu(MainActivity.this, "↕", series ? "Sort TV Shows" : "Sort Movies",
+                        sortLabels, vodSortIndex(currentSort[0]),
+                        idx -> applyCatalogSortAndFilter.accept(VOD_SORT_OPTIONS[idx][0], currentCat[0]),
+                        "CANCEL");
+                });
+
+                catMenuBtn.setOnClickListener(v -> {
+                    int checked = Math.max(0, catMenuIds.indexOf(currentCat[0]));
+                    ThemeDialogs.showMenu(MainActivity.this, "☰", series ? "TV Show Categories" : "Movie Categories",
+                        catMenuLabels.toArray(new String[0]), checked,
+                        idx -> applyCatalogSortAndFilter.accept(currentSort[0], catMenuIds.get(idx)),
+                        "CANCEL");
+                });
+
+                syncControlsUi.run();
+                updateSubtitle.run();
                 page.addView(listView, listParams);
                 listView.setAdapter(adapter);
 
@@ -7538,8 +8259,10 @@ public class MainActivity extends Activity {
     }
 
     private int naturalChannelCompare(String first, String second) {
-        String a = channelSortKey(first);
-        String b = channelSortKey(second);
+        return compareNormalizedKeys(channelSortKey(first), channelSortKey(second));
+    }
+
+    private int compareNormalizedKeys(String a, String b) {
         boolean aNumeric = !a.isEmpty() && Character.isDigit(a.charAt(0));
         boolean bNumeric = !b.isEmpty() && Character.isDigit(b.charAt(0));
         if (aNumeric != bNumeric) return aNumeric ? -1 : 1;
