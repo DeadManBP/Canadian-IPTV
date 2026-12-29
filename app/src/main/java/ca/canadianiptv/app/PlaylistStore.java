@@ -262,6 +262,101 @@ final class PlaylistStore {
         return url;
     }
 
+    private static final Pattern M3U_VOD_EXT = Pattern.compile("\\.(mkv|mp4|avi|mov|flv|wmv|m4v)(?:\\?.*)?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U_SXEX = Pattern.compile("^(.*?)\\bS(\\d{1,2})\\s*[-._ ]*E(\\d{1,3})\\b(.*)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U_XX_EP = Pattern.compile("^(.*?)\\b(\\d{1,2})x(\\d{1,3})\\b(.*)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U_WORD_EP = Pattern.compile("^(.*?)\\bSeason\\s*(\\d{1,2})\\b.*?\\b(?:Episode|Ep\\.?)\\s*(\\d{1,3})\\b(.*)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U_SERIES_GRP = Pattern.compile("\\b(?:series|tv\\s*shows?)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern M3U_MOVIE_GRP = Pattern.compile("\\b(?:vod|movies?|films?|cinema)\\b", Pattern.CASE_INSENSITIVE);
+
+    static final class M3uEpisodeMatch {
+        final String seriesName;
+        final int seasonNum;
+        final int episodeNum;
+        final String episodeTitle;
+        final String ext;
+
+        M3uEpisodeMatch(String seriesName, int seasonNum, int episodeNum, String episodeTitle, String ext) {
+            this.seriesName = seriesName;
+            this.seasonNum = seasonNum;
+            this.episodeNum = episodeNum;
+            this.episodeTitle = episodeTitle;
+            this.ext = ext;
+        }
+    }
+
+    private static String extractVodExt(String url) {
+        if (url == null) return "mp4";
+        Matcher m = M3U_VOD_EXT.matcher(url);
+        return m.find() ? m.group(1).toLowerCase(Locale.ROOT) : "mp4";
+    }
+
+    private static String trimSepEdges(String raw, boolean trailing) {
+        if (raw == null) return "";
+        return trailing
+            ? raw.replaceAll("[-:|•._\\s]+$", "").trim()
+            : raw.replaceAll("^[-:|•._\\s]+", "").trim();
+    }
+
+    static M3uEpisodeMatch classifyM3uEpisode(String name, String group, String url) {
+        String safeName = name == null ? "" : name.trim();
+        String safeGroup = group == null ? "" : group.trim();
+        String safeUrl = url == null ? "" : url.trim();
+        String ext = extractVodExt(safeUrl);
+
+        Matcher m1 = M3U_SXEX.matcher(safeName);
+        if (m1.matches()) {
+            String base = trimSepEdges(m1.group(1), true);
+            if (base.isEmpty()) base = safeName;
+            int sn = parsePosInt(m1.group(2), 1);
+            int en = parsePosInt(m1.group(3), 1);
+            String tail = trimSepEdges(m1.group(4), false);
+            return new M3uEpisodeMatch(base, sn, en, tail.isEmpty() ? ("Episode " + en) : tail, ext);
+        }
+
+        Matcher m2 = M3U_XX_EP.matcher(safeName);
+        if (m2.matches()) {
+            String base = trimSepEdges(m2.group(1), true);
+            if (base.isEmpty()) base = safeName;
+            int sn = parsePosInt(m2.group(2), 1);
+            int en = parsePosInt(m2.group(3), 1);
+            String tail = trimSepEdges(m2.group(4), false);
+            return new M3uEpisodeMatch(base, sn, en, tail.isEmpty() ? ("Episode " + en) : tail, ext);
+        }
+
+        Matcher m3 = M3U_WORD_EP.matcher(safeName);
+        if (m3.matches()) {
+            String base = trimSepEdges(m3.group(1), true);
+            if (base.isEmpty()) base = safeName;
+            int sn = parsePosInt(m3.group(2), 1);
+            int en = parsePosInt(m3.group(3), 1);
+            String tail = trimSepEdges(m3.group(4), false);
+            return new M3uEpisodeMatch(base, sn, en, tail.isEmpty() ? ("Episode " + en) : tail, ext);
+        }
+
+        String lowerUrl = safeUrl.toLowerCase(Locale.ROOT);
+        if (lowerUrl.contains("/series/") || (M3U_SERIES_GRP.matcher(safeGroup).find() && M3U_VOD_EXT.matcher(safeUrl).find())) {
+            return new M3uEpisodeMatch(safeName, 1, 1, safeName, ext);
+        }
+        return null;
+    }
+
+    static boolean isM3uMovieEntry(String group, String url) {
+        String safeUrl = url == null ? "" : url.trim();
+        if (safeUrl.toLowerCase(Locale.ROOT).contains("/movie/")) return true;
+        String safeGroup = group == null ? "" : group.trim();
+        return M3U_MOVIE_GRP.matcher(safeGroup).find() && M3U_VOD_EXT.matcher(safeUrl).find();
+    }
+
+    private static int parsePosInt(String raw, int fallback) {
+        try {
+            int v = Integer.parseInt(raw.trim());
+            return v > 0 ? v : fallback;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
     static String formatDurationMs(long ms) {
         if (ms <= 0L) return "0:00";
         long totalSec = ms / 1000L;
@@ -303,12 +398,32 @@ final class PlaylistStore {
     static void saveVodProgress(SharedPreferences prefs, String url, long positionMs, long durationMs, boolean forceWatched) {
         if (url == null || url.isEmpty()) return;
         Map<String, VodProgress> all = loadAllVodProgress(prefs);
-        boolean watched = forceWatched || (durationMs > 60000L && positionMs >= (durationMs * 9L) / 10L);
+        VodProgress existing = all.get(url);
+        long resolvedDur = Math.max(durationMs, existing != null ? existing.durationMs : 0L);
+        boolean watched = forceWatched || (resolvedDur > 60000L && positionMs >= (resolvedDur * 9L) / 10L);
         if (!watched && positionMs < 15000L) {
             all.remove(url);
         } else {
-            all.put(url, new VodProgress(watched ? 0L : positionMs, durationMs, System.currentTimeMillis(), watched));
+            long storedDur = watched ? Math.max(resolvedDur, 60000L) : Math.max(0L, resolvedDur);
+            all.put(url, new VodProgress(watched ? storedDur : positionMs, storedDur, System.currentTimeMillis(), watched));
         }
+        persistVodProgressMap(prefs, all);
+    }
+
+    static void markVodWatched(SharedPreferences prefs, String url, boolean watched, long knownDurMs) {
+        if (url == null || url.isEmpty()) return;
+        Map<String, VodProgress> all = loadAllVodProgress(prefs);
+        VodProgress existing = all.get(url);
+        if (watched) {
+            long dur = Math.max(knownDurMs, Math.max(existing != null ? existing.durationMs : 0L, 60000L));
+            all.put(url, new VodProgress(dur, dur, System.currentTimeMillis(), true));
+        } else {
+            all.remove(url);
+        }
+        persistVodProgressMap(prefs, all);
+    }
+
+    private static void persistVodProgressMap(SharedPreferences prefs, Map<String, VodProgress> all) {
         // Keep newest 500 entries to stay lightweight
         while (all.size() > 500) {
             String oldestKey = null;
@@ -513,6 +628,12 @@ final class PlaylistStore {
                 JSONObject f = new JSONObject();
                 f.put("name", name);
                 f.put("url", prefs.getString("url_" + name, ""));
+                String logo = prefs.getString("fav_logo_" + name, "");
+                String sid = prefs.getString("fav_id_" + name, "");
+                String src = prefs.getString("fav_src_" + name, "");
+                if (!logo.isEmpty()) f.put("logoUrl", logo);
+                if (!sid.isEmpty()) f.put("streamId", sid);
+                if (!src.isEmpty()) f.put("sourceLabel", src);
                 favArr.put(f);
             }
             root.put("favourites", favArr);
@@ -573,6 +694,22 @@ final class PlaylistStore {
                     if (!n.isEmpty() && !u.isEmpty()) {
                         favNames.add(n);
                         ed.putString("url_" + n, u);
+                        String logo = f.optString("logoUrl", "");
+                        String sid = f.optString("streamId", "");
+                        String src = f.optString("sourceLabel", "");
+                        String trimmed = u.trim();
+                        if (src.isEmpty()) {
+                            String low = trimmed.toLowerCase(Locale.ROOT);
+                            if (!low.startsWith("http://") && !low.startsWith("https://")) {
+                                src = "TV Show";
+                                if (sid.isEmpty()) sid = trimmed;
+                            } else if (low.contains("/movie/")) {
+                                src = "Movie";
+                            }
+                        }
+                        if (!logo.isEmpty()) ed.putString("fav_logo_" + n, logo);
+                        if (!sid.isEmpty()) ed.putString("fav_id_" + n, sid);
+                        if (!src.isEmpty()) ed.putString("fav_src_" + n, src);
                     }
                 }
                 ed.putStringSet("favourites", favNames);
@@ -612,6 +749,8 @@ final class PlaylistStore {
                 if (s.has("parental_pin")) ed.putString("parental_pin", s.optString("parental_pin", ""));
             }
             ed.putLong("live_catalog_saved_at", 0L);
+            ed.putLong("movies_catalog_saved_at", 0L);
+            ed.putLong("series_catalog_saved_at", 0L);
             ed.apply();
             return true;
         } catch (Exception e) {

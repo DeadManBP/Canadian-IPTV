@@ -183,6 +183,7 @@ public class MainActivity extends Activity {
     private final ExecutorService epgExecutor = Executors.newFixedThreadPool(3);
     private final ExecutorService healthExecutor = Executors.newFixedThreadPool(6);
     private final ExecutorService catalogRefreshExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService searchExecutor = Executors.newFixedThreadPool(4);
     private final java.util.concurrent.ConcurrentHashMap<String, Integer> streamHealth = new java.util.concurrent.ConcurrentHashMap<>();
     private ArrayList<PlaylistStore.PlaylistSource> playlists = new ArrayList<>();
     private String providerServer = "";
@@ -207,6 +208,23 @@ public class MainActivity extends Activity {
     private int providerCurrentPage = 0;
     private String lastPlayedChannelName = "";
     private String lastPlayedChannelUrl = "";
+    private boolean currentPlaybackIsVod = false;
+    private long currentVodExpectedDurMs = 0L;
+    private boolean currentPlaybackCompleted = false;
+    private String currentPlaybackCompletedUrl = "";
+    private String lastPlayedPlaybackTitle = "";
+    private String lastPlayedPlaybackUrl = "";
+    private String lastOpenedVodUrl = "";
+    private String lastOpenedSeriesBack = "SERIES";
+    private String lastInteractedMediaKey = "";
+    private String savedSearchScope = "ALL";
+    private String savedSearchSelectedKey = "";
+    private volatile VodCatalogResult moviesCatalogMemoryCache;
+    private volatile VodCatalogResult seriesCatalogMemoryCache;
+    private final java.util.concurrent.ConcurrentHashMap<String, SeriesDetailData> seriesDetailMemoryCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, SeriesDetailData> m3uSeriesDetailMap =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private int providerLastChannelIndex = 0;
     private int freeLastChannelIndex = 0;
     private int catalogLastIndex = 0;
@@ -236,6 +254,16 @@ public class MainActivity extends Activity {
     private final LruCache<String, String[]> epgCache = new LruCache<>(500);
     private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
     private static final Pattern LEADING_NON_ALNUM = Pattern.compile("^[^\\p{L}\\p{N}]+");
+
+    private void invalidateRuntimeCatalogCaches() {
+        providerChannelCache = null;
+        providerChannelCacheKey = "";
+        providerChannelCacheTime = 0L;
+        moviesCatalogMemoryCache = null;
+        seriesCatalogMemoryCache = null;
+        m3uSeriesDetailMap.clear();
+        seriesDetailMemoryCache.clear();
+    }
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -271,6 +299,11 @@ public class MainActivity extends Activity {
         freeSelectedCategory = saved.getString("free_selected_category", "");
         lastPlayedChannelName = saved.getString("last_played_name", "");
         lastPlayedChannelUrl = saved.getString("last_played_url", "");
+        lastOpenedVodUrl = saved.getString("last_opened_vod_url", "");
+        lastOpenedSeriesId = saved.getString("last_opened_series_id", "");
+        lastOpenedSeriesName = saved.getString("last_opened_series_name", "");
+        lastOpenedSeriesSeason = saved.getString("last_opened_series_season", "");
+        lastOpenedSeriesBack = saved.getString("last_opened_series_back", "SERIES");
         loadRecentChannels(saved);
         favourites.clear();
         favouriteUrls.clear();
@@ -348,8 +381,11 @@ public class MainActivity extends Activity {
     private void launchInitialSection(android.content.SharedPreferences saved) {
         String startupMode = saved.getString("startup_mode", "HOME");
         if ("RESUME_CHANNEL".equals(startupMode) && !lastPlayedChannelUrl.isEmpty() && !lastPlayedChannelName.isEmpty()) {
-            String rawLast = saved.getString("last_section", hasAnyEnabledPlaylist() ? "GUIDE" : "FREE TV");
-            activeBrowseSection = "LIVE TV".equals(rawLast) ? "GUIDE" : rawLast;
+            String rawLast = saved.getString("last_section", "");
+            boolean liveTarget = "GUIDE".equals(rawLast) || "LIVE TV".equals(rawLast)
+                || "FREE TV".equals(rawLast) || "DEMO".equals(rawLast) || "FAVOURITES".equals(rawLast);
+            String resolved = "LIVE TV".equals(rawLast) ? "GUIDE" : rawLast;
+            activeBrowseSection = liveTarget ? resolved : (hasAnyEnabledPlaylist() ? "GUIDE" : "FREE TV");
             playDemo(lastPlayedChannelName, lastPlayedChannelUrl);
             return;
         }
@@ -361,8 +397,8 @@ public class MainActivity extends Activity {
                 opened = true;
             }
             else if ("FREE TV".equals(lastSection)) { showLiveTv(); opened = true; }
-            else if ("MOVIES".equals(lastSection) && !providerServer.isEmpty()) { showMovies(); opened = true; }
-            else if ("SERIES".equals(lastSection) && !providerServer.isEmpty()) { showSeries(); opened = true; }
+            else if ("MOVIES".equals(lastSection) && (hasAnyEnabledPlaylist() || !providerServer.isEmpty())) { showMovies(); opened = true; }
+            else if ("SERIES".equals(lastSection) && (hasAnyEnabledPlaylist() || !providerServer.isEmpty())) { showSeries(); opened = true; }
             else if ("FAVOURITES".equals(lastSection)) { showFavourites(); opened = true; }
         }
         if (!opened) {
@@ -678,9 +714,7 @@ public class MainActivity extends Activity {
                 prefs.edit().putLong("live_catalog_saved_at", 0L)
                     .putLong("movies_catalog_saved_at", 0L)
                     .putLong("series_catalog_saved_at", 0L).apply();
-                providerChannelCache = null;
-                providerChannelCacheKey = "";
-                providerChannelCacheTime = 0L;
+                invalidateRuntimeCatalogCaches();
                 freeTvCatalogCache = null;
                 java.io.File freeCacheDir = new java.io.File(getCacheDir(), "freetv_m3u");
                 if (freeCacheDir.exists() && freeCacheDir.isDirectory()) {
@@ -900,7 +934,7 @@ public class MainActivity extends Activity {
             boolean ok = PlaylistStore.importBackupJson(getSharedPreferences("canadian_iptv", MODE_PRIVATE), sb.toString(), this::encrypt);
             if (ok) {
                 reloadAppStateFromPrefs();
-                providerChannelCache = null;
+                invalidateRuntimeCatalogCaches();
                 Toast.makeText(this, "Backup restored successfully!", Toast.LENGTH_LONG).show();
                 renderSettingsScreen();
             } else {
@@ -922,8 +956,10 @@ public class MainActivity extends Activity {
                     android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
                     playlists.add(source);
                     syncActiveCredentialsFromPlaylists(prefs, true);
-                    providerChannelCache = null;
-                    prefs.edit().putLong("live_catalog_saved_at", 0L).apply();
+                    invalidateRuntimeCatalogCaches();
+                    prefs.edit().putLong("live_catalog_saved_at", 0L)
+                        .putLong("movies_catalog_saved_at", 0L)
+                        .putLong("series_catalog_saved_at", 0L).apply();
                     Toast.makeText(MainActivity.this, "Added playlist: " + source.name, Toast.LENGTH_LONG).show();
                     if (onUpdated != null) onUpdated.run();
                 });
@@ -938,7 +974,7 @@ public class MainActivity extends Activity {
                 if (ok) {
                     runOnUiThread(() -> {
                         reloadAppStateFromPrefs();
-                        providerChannelCache = null;
+                        invalidateRuntimeCatalogCaches();
                         Toast.makeText(MainActivity.this, "Backup restored from phone!", Toast.LENGTH_LONG).show();
                         if (onUpdated != null) onUpdated.run();
                     });
@@ -1189,14 +1225,20 @@ public class MainActivity extends Activity {
                 if (idx == 0) {
                     src.enabled = !src.enabled;
                     syncActiveCredentialsFromPlaylists(prefs, true);
-                    providerChannelCache = null;
+                    invalidateRuntimeCatalogCaches();
+                    prefs.edit().putLong("live_catalog_saved_at", 0L)
+                        .putLong("movies_catalog_saved_at", 0L)
+                        .putLong("series_catalog_saved_at", 0L).apply();
                     showProviderLogin(src.id, null);
                 } else if (idx == 1) {
                     showProviderLogin(src.id, null);
                 } else if (idx == 2) {
                     playlists.remove(position);
                     syncActiveCredentialsFromPlaylists(prefs, true);
-                    providerChannelCache = null;
+                    invalidateRuntimeCatalogCaches();
+                    prefs.edit().putLong("live_catalog_saved_at", 0L)
+                        .putLong("movies_catalog_saved_at", 0L)
+                        .putLong("series_catalog_saved_at", 0L).apply();
                     showProviderLogin(playlists.isEmpty() ? null : playlists.get(0).id, null);
                 }
             }, "CANCEL");
@@ -1498,7 +1540,7 @@ public class MainActivity extends Activity {
                         }
                         if (!playlists.contains(target)) playlists.add(target);
                         syncActiveCredentialsFromPlaylists(prefs, true);
-                        providerChannelCache = null;
+                        invalidateRuntimeCatalogCaches();
                         prefs.edit().putLong("live_catalog_saved_at", 0L)
                             .putLong("movies_catalog_saved_at", 0L)
                             .putLong("series_catalog_saved_at", 0L).apply();
@@ -1703,12 +1745,18 @@ public class MainActivity extends Activity {
                 } else if (src.isM3u()) {
                     ArrayList<String[]> m3uRows = PlaylistStore.loadM3uSource(this, src, refreshInterval, forceNetwork);
                     for (String[] row : m3uRows) {
+                        String entryName = row[0] == null ? "" : row[0];
+                        String rawGroup = row[1] == null ? "" : row[1];
+                        String streamUrl = row[2] == null ? "" : row[2];
+                        if (PlaylistStore.classifyM3uEpisode(entryName, rawGroup, streamUrl) != null
+                                || PlaylistStore.isM3uMovieEntry(rawGroup, streamUrl)) {
+                            continue;
+                        }
                         String groupKey = row[4];
-                        String rawGroup = row[1];
                         String label = multiMode ? (src.name + " • " + rawGroup) : rawGroup;
                         if (!mergedCategories.containsKey(groupKey)) mergedCategories.put(groupKey, label);
                         mergedChannels.add(new String[]{
-                            row[0], groupKey, row[2], row[3], row[5], "m3u8", "0", src.name
+                            entryName, groupKey, streamUrl, row[3], row[5], "m3u8", "0", src.name
                         });
                     }
                 }
@@ -3232,14 +3280,14 @@ public class MainActivity extends Activity {
         actions.add(new String[]{"▦   TV Guide", hasSources ? "Live channels, Now/Next programmes, catch-up & versions" : "Connect Xtream or M3U in Sources for TV Guide"});
         runners.add(this::showTvGuide);
 
-        if (providerConnected) {
+        if (hasSources) {
             actions.add(new String[]{"▤   Movies", "Browse movies with resume & watched tracking"});
             runners.add(this::showMovies);
             actions.add(new String[]{"▥   TV Shows", "Browse series, season tabs & episodes"});
             runners.add(this::showSeries);
         }
 
-        actions.add(new String[]{"★   My List", favourites.size() + " saved channels with live what's playing"});
+        actions.add(new String[]{"★   My List", favourites.size() + " saved titles with live programmes, Movies & Shows"});
         runners.add(this::showFavourites);
 
         actions.add(new String[]{"▶   Free TV", "Canada (Free-TV) & iptv-org worldwide streams (auto health check)"});
@@ -3307,12 +3355,56 @@ public class MainActivity extends Activity {
         listView.requestFocus();
     }
 
+    private static String normalizeSearchText(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String nfd = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD);
+        String noMarks = COMBINING_MARKS.matcher(nfd).replaceAll("");
+        return noMarks.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9\\s]", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    }
+
+    private static int scoreSearchMatch(String normQuery, String[] tokens, String rawTitle, String rawExtra) {
+        String nt = normalizeSearchText(rawTitle);
+        String ne = normalizeSearchText(rawExtra);
+        String combined = ne.isEmpty() ? nt : (nt + " " + ne);
+        if (normQuery.isEmpty() || combined.isEmpty()) return 0;
+        for (String tok : tokens) {
+            if (!tok.isEmpty() && !combined.contains(tok)) return 0;
+        }
+        int score = 0;
+        if (nt.equals(normQuery)) score += 100;
+        else if (nt.startsWith(normQuery)) score += 70;
+        else if (nt.contains(normQuery)) score += 45;
+        else if (tokens.length > 1) {
+            boolean allInTitle = true;
+            for (String tok : tokens) {
+                if (!tok.isEmpty() && !nt.contains(tok)) { allInTitle = false; break; }
+            }
+            score += allInTitle ? 30 : 12;
+        } else {
+            score += 10;
+        }
+        return score;
+    }
+
+    private void clearSavedSearchState() {
+        savedSearchScope = "ALL";
+        savedSearchSelectedKey = "";
+        currentPlaybackSearchQuery = "";
+    }
+
     private void showSearch() {
         showSearch("ALL");
     }
 
     private void showSearch(String initialScope) {
         activeBrowseSection = "SEARCH";
+        final android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        final java.util.Map<String, PlaylistStore.VodProgress> vodProgressMap =
+            new LinkedHashMap<>(PlaylistStore.loadAllVodProgress(prefs));
+
         LinearLayout root = createRoot("SEARCH");
         LinearLayout contentPane = new LinearLayout(this);
         contentPane.setOrientation(LinearLayout.VERTICAL);
@@ -3367,6 +3459,7 @@ public class MainActivity extends Activity {
             if (sc.equals(initialScope)) { resolvedInitial = sc; break; }
         }
         final String[] activeScope = {resolvedInitial};
+        savedSearchScope = resolvedInitial;
         final ArrayList<TextView> scopeButtons = new ArrayList<>();
 
         View bannerDiv = new View(this);
@@ -3381,14 +3474,60 @@ public class MainActivity extends Activity {
         resultsList.setDrawSelectorOnTop(false);
         contentPane.addView(resultsList, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        // [0]=name, [1]=detail, [2]=urlOrId, [3]=logo, [4]=kind(GUIDE/FREE/MOVIE/SERIES), [5]=streamId, [6]=sourceLabel
+        // [0]=name, [1]=detail, [2]=urlOrId, [3]=logo, [4]=kind(HEADER/GUIDE/FREE/MOVIE/SERIES), [5]=streamId, [6]=sourceLabel
         final ArrayList<String[]> searchResults = new ArrayList<>();
         final BaseAdapter resultsAdapter = new BaseAdapter() {
+            private static final int VIEW_TYPE_HEADER = 0;
+            private static final int VIEW_TYPE_ITEM = 1;
+
             @Override public int getCount() { return searchResults.size(); }
             @Override public Object getItem(int position) { return searchResults.get(position); }
             @Override public long getItemId(int position) { return position; }
+            @Override public int getViewTypeCount() { return 2; }
+            @Override public int getItemViewType(int position) {
+                return (position >= 0 && position < searchResults.size()
+                    && "HEADER".equals(searchResults.get(position)[4])) ? VIEW_TYPE_HEADER : VIEW_TYPE_ITEM;
+            }
+            @Override public boolean areAllItemsEnabled() { return false; }
+            @Override public boolean isEnabled(int position) {
+                return position >= 0 && position < searchResults.size()
+                    && !"HEADER".equals(searchResults.get(position)[4]);
+            }
 
             @Override public View getView(int position, View convertView, ViewGroup parent) {
+                if (getItemViewType(position) == VIEW_TYPE_HEADER) {
+                    EpgChannelRowHolder hdr;
+                    if (convertView == null) {
+                        LinearLayout hRow = new LinearLayout(MainActivity.this);
+                        hRow.setOrientation(LinearLayout.HORIZONTAL);
+                        hRow.setGravity(Gravity.CENTER_VERTICAL);
+                        hRow.setBackgroundColor(GROUP_BG);
+                        hRow.setPadding(dp(16), dp(6), dp(16), dp(6));
+                        hRow.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(34)));
+                        hRow.setFocusable(false);
+                        hRow.setClickable(false);
+
+                        hdr = new EpgChannelRowHolder();
+                        hdr.name = text("", 11, RED, true);
+                        hdr.name.setLetterSpacing(0.08f);
+                        hdr.name.setSingleLine(true);
+                        hRow.addView(hdr.name, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                        hdr.now = text("", 11, MUTED, true);
+                        hdr.now.setSingleLine(true);
+                        hRow.addView(hdr.now, params(-2, -2));
+
+                        hRow.setTag(hdr);
+                        convertView = hRow;
+                    } else {
+                        hdr = (EpgChannelRowHolder) convertView.getTag();
+                    }
+                    String[] hItem = searchResults.get(position);
+                    hdr.name.setText(hItem[0]);
+                    hdr.now.setText(hItem[1]);
+                    return convertView;
+                }
+
                 EpgChannelRowHolder holder;
                 if (convertView == null) {
                     LinearLayout row = new LinearLayout(MainActivity.this);
@@ -3423,104 +3562,285 @@ public class MainActivity extends Activity {
                 }
                 String[] item = searchResults.get(position);
                 boolean isFav = favourites.contains(item[0]);
-                holder.name.setText(item[0] + (isFav ? "  ★" : ""));
-                holder.now.setText(item[1]);
+                String nameDisplay = item[0] + (isFav ? "  ★" : "");
+                String detailDisplay = item[1];
+                int nameColor = WHITE;
+                int detailColor = MUTED;
+                if ("MOVIE".equals(item[4])) {
+                    PlaylistStore.VodProgress prog = vodProgressMap.get(item[2]);
+                    if (prog != null && prog.watched) {
+                        nameDisplay = "✓  " + nameDisplay;
+                        detailDisplay = detailDisplay + "  •  WATCHED";
+                        detailColor = GREEN;
+                    } else if (prog != null && prog.hasResumePoint()) {
+                        nameDisplay = "▶  " + nameDisplay;
+                        detailDisplay = detailDisplay + "  •  Resume " + PlaylistStore.formatDurationMs(prog.positionMs);
+                        detailColor = RED;
+                    }
+                }
+                holder.name.setText(nameDisplay);
+                holder.name.setTextColor(nameColor);
+                holder.now.setText(detailDisplay);
+                holder.now.setTextColor(detailColor);
                 loadChannelLogo(holder.logo, item[0], item[3], 38);
                 return convertView;
             }
         };
         resultsList.setAdapter(resultsAdapter);
 
+        final int[] focusedSearchPos = {0};
+        final boolean[] restorePendingFocus = {!savedSearchSelectedKey.isEmpty() && !currentPlaybackSearchQuery.trim().isEmpty()};
         final AtomicLong searchSeq = new AtomicLong(0L);
         Runnable runQuery = () -> {
-            final String q = queryInput.getText().toString().trim().toLowerCase(Locale.ROOT);
-            currentPlaybackSearchQuery = queryInput.getText().toString().trim();
+            final String rawQuery = queryInput.getText().toString().trim();
+            final String normQ = normalizeSearchText(rawQuery);
+            currentPlaybackSearchQuery = rawQuery;
             final long seq = searchSeq.incrementAndGet();
             final String scope = activeScope[0];
-            if (q.isEmpty()) {
+            savedSearchScope = scope;
+            if (rawQuery.isEmpty() || normQ.isEmpty()) {
                 searchResults.clear();
                 resultsAdapter.notifyDataSetChanged();
-                countStatus.setText("Enter a search term above");
+                countStatus.setText(rawQuery.isEmpty() ? "Type a channel, show, or movie title" : "0 results");
                 return;
             }
+            final String[] tokens = normQ.split("\\s+");
             countStatus.setText("Searching…");
+
             playlistExecutor.execute(() -> {
-                ArrayList<String[]> hits = new ArrayList<>();
-                android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+                if (searchSeq.get() != seq) return;
+                boolean needGuide = ("ALL".equals(scope) || "TV GUIDE".equals(scope)) && hasAnyEnabledPlaylist();
+                boolean needFree = "ALL".equals(scope) || "FREE TV".equals(scope);
+                boolean hasVodSources = hasAnyEnabledPlaylist() || !providerServer.isEmpty();
+                boolean needMovies = ("ALL".equals(scope) || "MOVIES".equals(scope)) && hasVodSources;
+                boolean needSeries = ("ALL".equals(scope) || "SERIES".equals(scope)) && hasVodSources;
+
+                java.util.concurrent.CompletableFuture<ProviderChannelData> guideFut = !needGuide ? null
+                    : (providerChannelCache != null
+                        ? java.util.concurrent.CompletableFuture.completedFuture(providerChannelCache)
+                        : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                            try { return loadProviderChannelData(); } catch (Exception e) { return null; }
+                        }, searchExecutor));
+
+                java.util.concurrent.CompletableFuture<FreeTvCatalogData> freeFut = !needFree ? null
+                    : (freeTvCatalogCache != null
+                        ? java.util.concurrent.CompletableFuture.completedFuture(freeTvCatalogCache)
+                        : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                            try { return loadFreeTvCatalog(false); } catch (Exception e) { return null; }
+                        }, searchExecutor));
+
+                java.util.concurrent.CompletableFuture<VodCatalogResult> moviesFut = !needMovies ? null
+                    : (moviesCatalogMemoryCache != null
+                        ? java.util.concurrent.CompletableFuture.completedFuture(moviesCatalogMemoryCache)
+                        : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                            try {
+                                VodCatalogResult r = fetchCombinedVodCatalogData(false, false);
+                                if (r != null && !r.items.isEmpty()) moviesCatalogMemoryCache = r;
+                                return r;
+                            } catch (Exception e) { return null; }
+                        }, searchExecutor));
+
+                java.util.concurrent.CompletableFuture<VodCatalogResult> seriesFut = !needSeries ? null
+                    : (seriesCatalogMemoryCache != null
+                        ? java.util.concurrent.CompletableFuture.completedFuture(seriesCatalogMemoryCache)
+                        : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                            try {
+                                VodCatalogResult r = fetchCombinedVodCatalogData(true, false);
+                                if (r != null && !r.items.isEmpty()) seriesCatalogMemoryCache = r;
+                                return r;
+                            } catch (Exception e) { return null; }
+                        }, searchExecutor));
+
+                ProviderChannelData guideData = null;
+                FreeTvCatalogData freeData = null;
+                VodCatalogResult moviesData = null;
+                VodCatalogResult seriesData = null;
+                try { if (guideFut != null) guideData = guideFut.join(); } catch (Exception ignored) { }
+                try { if (freeFut != null) freeData = freeFut.join(); } catch (Exception ignored) { }
+                try { if (moviesFut != null) moviesData = moviesFut.join(); } catch (Exception ignored) { }
+                try { if (seriesFut != null) seriesData = seriesFut.join(); } catch (Exception ignored) { }
+                if (searchSeq.get() != seq) return;
+
                 boolean hideAdult = prefs.getBoolean("hide_adult_groups", false);
+                boolean stripPrefixes = prefs.getBoolean("strip_group_prefixes", false);
                 Set<String> hidden = PlaylistStore.loadHiddenGroups(prefs);
 
-                if (("ALL".equals(scope) || "TV GUIDE".equals(scope)) && hasAnyEnabledPlaylist()) {
-                    try {
-                        ProviderChannelData data = loadProviderChannelData();
-                        for (String[] ch : data.channels) {
-                            String rawGroup = data.categories.getOrDefault(ch[1], "");
-                            if (hidden.contains(rawGroup)) continue;
-                            if (hideAdult && PlaylistStore.isAdultGroup(rawGroup)) continue;
-                            String[] epg = (!ch[4].isEmpty()) ? epgCache.get(ch[4]) : null;
-                            String nowShow = epg != null ? epg[0] : "";
-                            String nextShow = epg != null ? epg[1] : "";
-                            boolean matchTitle = ch[0].toLowerCase(Locale.ROOT).contains(q);
-                            boolean matchGuide = (nowShow.toLowerCase(Locale.ROOT).contains(q) || nextShow.toLowerCase(Locale.ROOT).contains(q));
-                            if (matchTitle || matchGuide) {
-                                String srcTag = ch.length > 7 && !ch[7].isEmpty() ? ch[7] : "TV Guide";
-                                String detail = matchGuide && !nowShow.isEmpty()
-                                    ? "GUIDE • ON NOW: " + nowShow
-                                    : "TV GUIDE • " + srcTag + (nowShow.isEmpty() ? "" : " • " + nowShow);
-                                hits.add(new String[]{ch[0], detail, ch[2], ch[3], "GUIDE", ch[4], srcTag});
-                            }
-                            if (hits.size() >= 250) break;
-                        }
-                    } catch (Exception ignored) { }
-                }
-                if (("ALL".equals(scope) || "FREE TV".equals(scope)) && hits.size() < 250) {
-                    try {
-                        FreeTvCatalogData freeData = loadFreeTvCatalog(false);
-                        for (String[] fch : freeData.channels) {
-                            if (fch[0].toLowerCase(Locale.ROOT).contains(q) || fch[1].toLowerCase(Locale.ROOT).contains(q)) {
-                                hits.add(new String[]{fch[0], "FREE TV • " + fch[1], fch[2], fch[3], "FREE", "", fch[1]});
-                                if (hits.size() >= 250) break;
-                            }
-                        }
-                    } catch (Exception ignored) { }
-                }
-                if (("ALL".equals(scope) || "MOVIES".equals(scope)) && !providerServer.isEmpty() && hits.size() < 250) {
-                    ArrayList<String[]> movies = new ArrayList<>();
-                    if (readMediaCatalogCache(movies, false)) {
-                        for (String[] m : movies) {
-                            if (m[0].toLowerCase(Locale.ROOT).contains(q)) {
-                                hits.add(new String[]{m[0], "MOVIE", m[2], m[3], "MOVIE", "", "Movies"});
-                                if (hits.size() >= 250) break;
-                            }
+                ArrayList<Object[]> seriesHits = new ArrayList<>();
+                ArrayList<Object[]> movieHits = new ArrayList<>();
+                ArrayList<Object[]> channelHits = new ArrayList<>();
+                ArrayList<Object[]> programmeHits = new ArrayList<>();
+                ArrayList<Object[]> freeHits = new ArrayList<>();
+
+                if (seriesData != null && seriesData.items != null) {
+                    for (String[] s : seriesData.items) {
+                        String rawGroup = seriesData.rawCatNames.getOrDefault(s[1], "");
+                        if (hideAdult && PlaylistStore.isAdultGroup(rawGroup)) continue;
+                        String cleanCat = stripPrefixes ? PlaylistStore.stripGroupPrefix(rawGroup) : rawGroup;
+                        String genre = s.length > 10 ? s[10] : "";
+                        int score = scoreSearchMatch(normQ, tokens, s[0], cleanCat + " " + genre);
+                        if (score > 0) {
+                            String year = s.length > 7 ? s[7] : "";
+                            StringBuilder det = new StringBuilder("TV SERIES");
+                            if (!cleanCat.isEmpty()) det.append(" • ").append(cleanCat);
+                            if (!year.isEmpty() && year.length() >= 4) det.append(" • ").append(year.substring(0, 4));
+                            seriesHits.add(new Object[]{score, new String[]{s[0], det.toString(), s[2], s[3], "SERIES", s[2], "TV Show"}});
                         }
                     }
                 }
-                if (("ALL".equals(scope) || "SERIES".equals(scope)) && !providerServer.isEmpty() && hits.size() < 250) {
-                    ArrayList<String[]> series = new ArrayList<>();
-                    if (readMediaCatalogCache(series, true)) {
-                        for (String[] s : series) {
-                            if (s[0].toLowerCase(Locale.ROOT).contains(q)) {
-                                hits.add(new String[]{s[0], "TV SERIES", s[2], s[3], "SERIES", "", "TV Shows"});
-                                if (hits.size() >= 250) break;
-                            }
+
+                if (moviesData != null && moviesData.items != null) {
+                    for (String[] m : moviesData.items) {
+                        String rawGroup = moviesData.rawCatNames.getOrDefault(m[1], "");
+                        if (hideAdult && PlaylistStore.isAdultGroup(rawGroup)) continue;
+                        String cleanCat = stripPrefixes ? PlaylistStore.stripGroupPrefix(rawGroup) : rawGroup;
+                        String genre = m.length > 10 ? m[10] : "";
+                        int score = scoreSearchMatch(normQ, tokens, m[0], cleanCat + " " + genre);
+                        if (score > 0) {
+                            String year = m.length > 7 ? m[7] : "";
+                            StringBuilder det = new StringBuilder("MOVIE");
+                            if (!cleanCat.isEmpty()) det.append(" • ").append(cleanCat);
+                            if (!year.isEmpty() && year.length() >= 4) det.append(" • ").append(year.substring(0, 4));
+                            movieHits.add(new Object[]{score, new String[]{m[0], det.toString(), m[2], m[3], "MOVIE", "", "Movie"}});
                         }
                     }
                 }
-                for (String[] recent : recentChannels) {
-                    if (recent[0].toLowerCase(Locale.ROOT).contains(q) && "ALL".equals(scope) && hits.size() < 250) {
-                        boolean dup = false;
-                        for (String[] h : hits) if (h[2].equals(recent[1])) { dup = true; break; }
-                        if (!dup) hits.add(new String[]{recent[0], "RECENT", recent[1], "", "GUIDE", "", "Recent"});
+
+                java.util.HashSet<String> seenGuideUrls = new java.util.HashSet<>();
+                if (guideData != null && guideData.channels != null) {
+                    for (String[] ch : guideData.channels) {
+                        String rawGroup = guideData.categories.getOrDefault(ch[1], "");
+                        if (hidden.contains(rawGroup)) continue;
+                        if (hideAdult && PlaylistStore.isAdultGroup(rawGroup)) continue;
+                        String[] epg = (!ch[4].isEmpty()) ? epgCache.get(ch[4]) : null;
+                        String nowShow = epg != null ? epg[0] : "";
+                        String nextShow = epg != null ? epg[1] : "";
+                        String srcTag = ch.length > 7 && !ch[7].isEmpty() ? ch[7] : "TV Guide";
+                        int chScore = scoreSearchMatch(normQ, tokens, ch[0], srcTag);
+                        int progScore = (nowShow.isEmpty() && nextShow.isEmpty()) ? 0
+                            : scoreSearchMatch(normQ, tokens, nowShow + " " + nextShow, ch[0]);
+                        if (chScore > 0) {
+                            seenGuideUrls.add(ch[2]);
+                            String detail = "TV GUIDE • " + srcTag + (hasMeaningfulProgram(nowShow) ? " • " + nowShow : "");
+                            channelHits.add(new Object[]{chScore, new String[]{ch[0], detail, ch[2], ch[3], "GUIDE", ch[4], srcTag}});
+                        } else if (progScore > 0) {
+                            seenGuideUrls.add(ch[2]);
+                            String detail = "ON NOW: " + nowShow + (nextShow.isEmpty() ? "" : " • Next: " + nextShow);
+                            programmeHits.add(new Object[]{progScore, new String[]{ch[0], detail, ch[2], ch[3], "GUIDE", ch[4], srcTag}});
+                        }
                     }
                 }
+
+                if ("ALL".equals(scope)) {
+                    for (String[] recent : recentChannels) {
+                        if (seenGuideUrls.contains(recent[1])) continue;
+                        int sc = scoreSearchMatch(normQ, tokens, recent[0], "Recent");
+                        if (sc > 0) {
+                            seenGuideUrls.add(recent[1]);
+                            channelHits.add(new Object[]{sc, new String[]{recent[0], "RECENT CHANNEL", recent[1], "", "GUIDE", "", "Recent"}});
+                        }
+                    }
+                }
+
+                if (freeData != null && freeData.channels != null) {
+                    for (String[] fch : freeData.channels) {
+                        int sc = scoreSearchMatch(normQ, tokens, fch[0], fch[1]);
+                        if (sc > 0) {
+                            freeHits.add(new Object[]{sc, new String[]{fch[0], "FREE TV • " + fch[1], fch[2], fch[3], "FREE", "", fch[1]}});
+                        }
+                    }
+                }
+
+                java.util.Comparator<Object[]> hitCmp = (a, b) -> {
+                    int c = Integer.compare((Integer) b[0], (Integer) a[0]);
+                    if (c != 0) return c;
+                    return naturalChannelCompare(((String[]) a[1])[0], ((String[]) b[1])[0]);
+                };
+                seriesHits.sort(hitCmp);
+                movieHits.sort(hitCmp);
+                channelHits.sort(hitCmp);
+                programmeHits.sort(hitCmp);
+                freeHits.sort(hitCmp);
+
+                ArrayList<String[]> grouped = new ArrayList<>();
+                int totalCount = 0;
+                int sCount = Math.min(seriesHits.size(), 60);
+                if (sCount > 0) {
+                    totalCount += sCount;
+                    grouped.add(new String[]{"📺  TV SHOWS", seriesHits.size() + (seriesHits.size() > 60 ? " (top 60)" : ""), "", "", "HEADER", "", ""});
+                    for (int i = 0; i < sCount; i++) grouped.add((String[]) seriesHits.get(i)[1]);
+                }
+                int mCount = Math.min(movieHits.size(), 60);
+                if (mCount > 0) {
+                    totalCount += mCount;
+                    grouped.add(new String[]{"🎬  MOVIES", movieHits.size() + (movieHits.size() > 60 ? " (top 60)" : ""), "", "", "HEADER", "", ""});
+                    for (int i = 0; i < mCount; i++) grouped.add((String[]) movieHits.get(i)[1]);
+                }
+                int cCount = Math.min(channelHits.size(), 60);
+                if (cCount > 0) {
+                    totalCount += cCount;
+                    grouped.add(new String[]{"📡  CHANNELS", channelHits.size() + (channelHits.size() > 60 ? " (top 60)" : ""), "", "", "HEADER", "", ""});
+                    for (int i = 0; i < cCount; i++) grouped.add((String[]) channelHits.get(i)[1]);
+                }
+                int pCount = Math.min(programmeHits.size(), 40);
+                if (pCount > 0) {
+                    totalCount += pCount;
+                    grouped.add(new String[]{"🕒  PROGRAMMES", programmeHits.size() + (programmeHits.size() > 40 ? " (top 40)" : ""), "", "", "HEADER", "", ""});
+                    for (int i = 0; i < pCount; i++) grouped.add((String[]) programmeHits.get(i)[1]);
+                }
+                int fCount = Math.min(freeHits.size(), 60);
+                if (fCount > 0) {
+                    totalCount += fCount;
+                    grouped.add(new String[]{"🛰  FREE TV", freeHits.size() + (freeHits.size() > 60 ? " (top 60)" : ""), "", "", "HEADER", "", ""});
+                    for (int i = 0; i < fCount; i++) grouped.add((String[]) freeHits.get(i)[1]);
+                }
+
+                final int finalTotal = totalCount;
+                final java.util.Map<String, PlaylistStore.VodProgress> freshProgress = PlaylistStore.loadAllVodProgress(prefs);
                 runOnUiThread(() -> {
                     if (isFinishing() || searchSeq.get() != seq || contentPane.getParent() == null) return;
+                    vodProgressMap.clear();
+                    vodProgressMap.putAll(freshProgress);
                     searchResults.clear();
-                    searchResults.addAll(hits);
+                    searchResults.addAll(grouped);
                     resultsAdapter.notifyDataSetChanged();
-                    countStatus.setText(hits.size() + " result" + (hits.size() == 1 ? "" : "s"));
+                    countStatus.setText(finalTotal + " result" + (finalTotal == 1 ? "" : "s"));
+
+                    int matchedIdx = -1;
+                    int firstItemIdx = -1;
+                    for (int i = 0; i < searchResults.size(); i++) {
+                        String[] row = searchResults.get(i);
+                        if ("HEADER".equals(row[4])) continue;
+                        if (firstItemIdx < 0) firstItemIdx = i;
+                        if (!savedSearchSelectedKey.isEmpty()
+                                && savedSearchSelectedKey.equals(row[4] + "|" + row[2] + "|" + row[0])) {
+                            matchedIdx = i;
+                            break;
+                        }
+                    }
+                    int selectIdx = matchedIdx >= 0 ? matchedIdx : Math.max(0, firstItemIdx);
+                    if (!searchResults.isEmpty()) {
+                        focusedSearchPos[0] = selectIdx;
+                        resultsList.setSelectionFromTop(selectIdx, dp(120));
+                        if (restorePendingFocus[0] && matchedIdx >= 0) {
+                            restorePendingFocus[0] = false;
+                            final int finalMatchedIdx = matchedIdx;
+                            resultsList.post(() -> {
+                                if (!isFinishing() && contentPane.getParent() != null) {
+                                    resultsList.setSelectionFromTop(finalMatchedIdx, dp(120));
+                                    resultsList.requestFocus();
+                                }
+                            });
+                        }
+                    }
                 });
             });
+        };
+
+        final Handler debounceHandler = new Handler(Looper.getMainLooper());
+        final Runnable[] pendingDebounce = {null};
+        final Runnable triggerImmediateSearch = () -> {
+            if (pendingDebounce[0] != null) debounceHandler.removeCallbacks(pendingDebounce[0]);
+            runQuery.run();
         };
 
         for (String sc : scopes) {
@@ -3533,36 +3853,75 @@ public class MainActivity extends Activity {
             scopeButtons.add(pill);
             pill.setOnClickListener(v -> {
                 activeScope[0] = sc;
+                savedSearchScope = sc;
+                savedSearchSelectedKey = "";
+                restorePendingFocus[0] = false;
                 for (TextView b : scopeButtons) {
                     boolean active = b.getText().toString().equals(sc);
                     GradientDrawable bg = round(active ? RED_DARK : PANEL_LIGHT, 8);
                     bg.setStroke(dp(1), active ? RED : DIVIDER);
                     b.setBackground(bg);
                 }
-                runQuery.run();
+                triggerImmediateSearch.run();
             });
         }
 
-        goBtn.setOnClickListener(v -> runQuery.run());
+        final String[] lastWatchedText = {currentPlaybackSearchQuery.trim()};
+        queryInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(android.text.Editable s) {
+                String trimmed = s == null ? "" : s.toString().trim();
+                if (trimmed.equals(lastWatchedText[0])) return;
+                lastWatchedText[0] = trimmed;
+                savedSearchSelectedKey = "";
+                restorePendingFocus[0] = false;
+                if (pendingDebounce[0] != null) debounceHandler.removeCallbacks(pendingDebounce[0]);
+                pendingDebounce[0] = runQuery;
+                debounceHandler.postDelayed(pendingDebounce[0], 350L);
+            }
+        });
+
+        goBtn.setOnClickListener(v -> {
+            savedSearchSelectedKey = "";
+            restorePendingFocus[0] = false;
+            triggerImmediateSearch.run();
+        });
         queryInput.setOnEditorActionListener((v, actionId, event) -> {
-            runQuery.run();
+            savedSearchSelectedKey = "";
+            restorePendingFocus[0] = false;
+            triggerImmediateSearch.run();
             return true;
         });
 
-        final int[] focusedSearchPos = {0};
         resultsList.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                focusedSearchPos[0] = position;
+                if (position >= 0 && position < searchResults.size()
+                        && !"HEADER".equals(searchResults.get(position)[4])) {
+                    focusedSearchPos[0] = position;
+                }
             }
             @Override public void onNothingSelected(AdapterView<?> parent) { }
         });
 
+        final java.util.function.Consumer<String[]> rememberSearchSelection = hit -> {
+            savedSearchScope = activeScope[0];
+            currentPlaybackSearchQuery = queryInput.getText().toString().trim();
+            savedSearchSelectedKey = hit[4] + "|" + hit[2] + "|" + hit[0];
+        };
+
         resultsList.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= searchResults.size()) return;
-            focusedSearchPos[0] = position;
             String[] hit = searchResults.get(position);
+            if ("HEADER".equals(hit[4])) return;
+            focusedSearchPos[0] = position;
+            rememberSearchSelection.accept(hit);
             if ("SERIES".equals(hit[4])) {
-                loadSeriesEpisodes(hit[0], hit[2]);
+                loadSeriesEpisodes(hit[0], hit[2], "SEARCH");
+            } else if ("MOVIE".equals(hit[4])) {
+                currentSeriesEpisodes.clear();
+                currentSeriesEpisodeIndex = -1;
+                playMediaWithResumeCheck(hit[0], hit[2], 0L, false);
             } else {
                 playDemo(hit[0], hit[2]);
             }
@@ -3571,41 +3930,86 @@ public class MainActivity extends Activity {
         attachTvListLongPressAndLeftNav(resultsList, null, () -> focusedSearchPos[0], true, position -> {
             if (position < 0 || position >= searchResults.size()) return;
             String[] hit = searchResults.get(position);
-            if ("SERIES".equals(hit[4])) {
-                loadSeriesEpisodes(hit[0], hit[2]);
-                return;
-            }
+            if ("HEADER".equals(hit[4])) return;
+            rememberSearchSelection.accept(hit);
             String name = hit[0];
-            String url = hit[2];
+            String urlOrId = hit[2];
             String logoUrl = hit[3];
+            String kind = hit[4];
             String streamId = hit.length > 5 ? hit[5] : "";
             String srcLabel = hit.length > 6 ? hit[6] : "";
             boolean isFav = favourites.contains(name);
-            int verCount = findOtherChannelVersions(name, url).size();
 
             ArrayList<String> optList = new ArrayList<>();
             ArrayList<Runnable> optActions = new ArrayList<>();
-            optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
-            optActions.add(() -> {
-                setChannelFavourite(name, url, logoUrl, streamId, srcLabel, !isFav);
-                resultsAdapter.notifyDataSetChanged();
-                Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
-            });
-            optList.add("▶  Play " + name);
-            optActions.add(() -> playDemo(name, url));
-            optList.add("⇄  Other Versions (" + verCount + ")");
-            optActions.add(() -> showChannelVersionsDialog(name, url));
-            if (!streamId.isEmpty()) {
-                optList.add("ⓘ  Programme & Catch-up Details");
-                optActions.add(() -> loadProgrammeDetails(name, streamId));
+
+            if ("SERIES".equals(kind)) {
+                optList.add("📺  Open Seasons & Episodes");
+                optActions.add(() -> loadSeriesEpisodes(name, urlOrId, "SEARCH"));
+                optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
+                optActions.add(() -> {
+                    setChannelFavourite(name, urlOrId, logoUrl, urlOrId, "TV Show", !isFav);
+                    resultsAdapter.notifyDataSetChanged();
+                    Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                });
+            } else if ("MOVIE".equals(kind)) {
+                optList.add("▶  Play / Resume Movie");
+                optActions.add(() -> {
+                    currentSeriesEpisodes.clear();
+                    currentSeriesEpisodeIndex = -1;
+                    playMediaWithResumeCheck(name, urlOrId, 0L, false);
+                });
+                optList.add("↻  Start Over");
+                optActions.add(() -> {
+                    currentSeriesEpisodes.clear();
+                    currentSeriesEpisodeIndex = -1;
+                    playVodStreamWithSeek(name, urlOrId, 0, 0L, 0L, false);
+                });
+                optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
+                optActions.add(() -> {
+                    setChannelFavourite(name, urlOrId, logoUrl, "", "Movie", !isFav);
+                    resultsAdapter.notifyDataSetChanged();
+                    Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                });
+                PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, urlOrId);
+                boolean isWatched = prog != null && prog.watched;
+                optList.add(isWatched ? "○  Mark Unwatched" : "✓  Mark Watched");
+                optActions.add(() -> {
+                    PlaylistStore.markVodWatched(prefs, urlOrId, !isWatched, prog != null ? prog.durationMs : 60000L);
+                    vodProgressMap.clear();
+                    vodProgressMap.putAll(PlaylistStore.loadAllVodProgress(prefs));
+                    resultsAdapter.notifyDataSetChanged();
+                    Toast.makeText(MainActivity.this, !isWatched ? "Marked watched" : "Marked unwatched", Toast.LENGTH_SHORT).show();
+                });
+            } else {
+                int verCount = findOtherChannelVersions(name, urlOrId).size();
+                optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
+                optActions.add(() -> {
+                    setChannelFavourite(name, urlOrId, logoUrl, streamId, srcLabel, !isFav);
+                    resultsAdapter.notifyDataSetChanged();
+                    Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                });
+                optList.add("▶  Play " + name);
+                optActions.add(() -> playDemo(name, urlOrId));
+                optList.add("⇄  Other Versions (" + verCount + ")");
+                optActions.add(() -> showChannelVersionsDialog(name, urlOrId));
+                if (!streamId.isEmpty()) {
+                    optList.add("ⓘ  Programme & Catch-up Details");
+                    optActions.add(() -> loadProgrammeDetails(name, streamId));
+                }
             }
-            ThemeDialogs.showMenu(MainActivity.this, "🔍", name, optList.toArray(new String[0]), -1,
-                which -> optActions.get(which).run(), "CLOSE");
+            ThemeDialogs.showMenu(MainActivity.this, "🔍", name, optList.toArray(new String[0]), -1, which -> {
+                if (which >= 0 && which < optActions.size()) optActions.get(which).run();
+            }, "CLOSE");
         });
 
         setContentView(root);
-        if (!currentPlaybackSearchQuery.isEmpty()) runQuery.run();
-        queryInput.requestFocus();
+        if (!currentPlaybackSearchQuery.isEmpty()) {
+            triggerImmediateSearch.run();
+        }
+        if (!restorePendingFocus[0]) {
+            queryInput.requestFocus();
+        }
     }
 
     private LinearLayout createRoot(String selected) {
@@ -3647,15 +4051,15 @@ public class MainActivity extends Activity {
         divp.bottomMargin = dp(8);
         rail.addView(divider, divp);
 
-        addRailItem(rail, "⌂   Home", selected.equals("HOME"), this::showHome);
+        addRailItem(rail, "⌂   Home", selected.equals("HOME"), () -> { clearSavedSearchState(); showHome(); });
         addRailItem(rail, "🔍   Search", selected.equals("SEARCH"), this::showSearch);
-        addRailItem(rail, "▦   TV Guide", selected.equals("GUIDE") || selected.equals("LIVE TV"), this::showTvGuide);
-        addRailItem(rail, "▶   Free TV", selected.equals("FREE TV") || selected.equals("DEMO"), this::showLiveTv);
-        addRailItem(rail, "▤   Movies", selected.equals("MOVIES"), this::showMovies);
-        addRailItem(rail, "▥   TV Shows", selected.equals("SERIES"), this::showSeries);
-        addRailItem(rail, "★   My List", selected.equals("FAVOURITES"), this::showFavourites);
-        addRailItem(rail, "⇄   Sources", selected.equals("PROVIDER"), this::showProviderLogin);
-        addRailItem(rail, "⚙   Settings", selected.equals("SETTINGS"), this::showSettings);
+        addRailItem(rail, "▦   TV Guide", selected.equals("GUIDE") || selected.equals("LIVE TV"), () -> { clearSavedSearchState(); showTvGuide(); });
+        addRailItem(rail, "▶   Free TV", selected.equals("FREE TV") || selected.equals("DEMO"), () -> { clearSavedSearchState(); showLiveTv(); });
+        addRailItem(rail, "▤   Movies", selected.equals("MOVIES"), () -> { clearSavedSearchState(); showMovies(); });
+        addRailItem(rail, "▥   TV Shows", selected.equals("SERIES"), () -> { clearSavedSearchState(); showSeries(); });
+        addRailItem(rail, "★   My List", selected.equals("FAVOURITES"), () -> { clearSavedSearchState(); showFavourites(); });
+        addRailItem(rail, "⇄   Sources", selected.equals("PROVIDER"), () -> { clearSavedSearchState(); showProviderLogin(); });
+        addRailItem(rail, "⚙   Settings", selected.equals("SETTINGS"), () -> { clearSavedSearchState(); showSettings(); });
 
         View spacer = new View(this);
         rail.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
@@ -3778,14 +4182,27 @@ public class MainActivity extends Activity {
         private final boolean showEpgDetails;
         private final boolean seriesMode;
         private final MediaRowAction customAction;
+        private final MediaRowAction optionsAction;
         private final java.util.Map<String, PlaylistStore.VodProgress> vodProgress;
 
         MediaListAdapter(ArrayList<String[]> items, boolean showEpgDetails, boolean seriesMode, MediaRowAction customAction) {
+            this(items, showEpgDetails, seriesMode, customAction, null);
+        }
+
+        MediaListAdapter(ArrayList<String[]> items, boolean showEpgDetails, boolean seriesMode,
+                MediaRowAction customAction, MediaRowAction optionsAction) {
             this.items = items;
             this.showEpgDetails = showEpgDetails;
             this.seriesMode = seriesMode;
             this.customAction = customAction;
+            this.optionsAction = optionsAction;
             this.vodProgress = PlaylistStore.loadAllVodProgress(getSharedPreferences("canadian_iptv", MODE_PRIVATE));
+        }
+
+        void reloadVodProgress() {
+            this.vodProgress.clear();
+            this.vodProgress.putAll(PlaylistStore.loadAllVodProgress(getSharedPreferences("canadian_iptv", MODE_PRIVATE)));
+            notifyDataSetChanged();
         }
 
         @Override public int getCount() { return items.size(); }
@@ -3885,7 +4302,9 @@ public class MainActivity extends Activity {
             holder.fav.setContentDescription("Add " + name + " to favourites");
             holder.fav.setOnClickListener(v -> {
                 boolean adding = !favourites.contains(name);
-                setChannelFavourite(name, url, logoUrl, epgStreamId, "", adding);
+                String favId = (!epgStreamId.isEmpty() ? epgStreamId : (seriesMode ? url : ""));
+                String favSrc = showEpgDetails ? "" : (seriesMode ? "TV Show" : "Movie");
+                setChannelFavourite(name, url, logoUrl, favId, favSrc, adding);
                 holder.fav.setText(favourites.contains(name) ? "★" : "☆");
                 Toast.makeText(MainActivity.this, adding ? "Added to My List ★" : "Removed from My List", Toast.LENGTH_SHORT).show();
             });
@@ -3905,8 +4324,45 @@ public class MainActivity extends Activity {
                 holder.play.setOnClickListener(v -> {
                     currentSeriesEpisodes.clear();
                     currentSeriesEpisodeIndex = -1;
-                    playMediaWithResumeCheck(name, url);
+                    playMediaWithResumeCheck(name, url, 0L, false);
                 });
+            }
+
+            if (optionsAction != null) {
+                View.OnLongClickListener longOpt = v -> {
+                    optionsAction.onPlay(item, holder.play);
+                    return true;
+                };
+                holder.play.setLongClickable(true);
+                holder.fav.setLongClickable(true);
+                convertView.setLongClickable(true);
+                holder.play.setOnLongClickListener(longOpt);
+                holder.fav.setOnLongClickListener(longOpt);
+                convertView.setOnLongClickListener(longOpt);
+                holder.play.setOnKeyListener((v, keyCode, event) -> {
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && event.getAction() == KeyEvent.ACTION_DOWN) {
+                        optionsAction.onPlay(item, holder.play);
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_MENU && event.getAction() == KeyEvent.ACTION_UP) {
+                        optionsAction.onPlay(item, holder.play);
+                        return true;
+                    }
+                    return false;
+                });
+                holder.fav.setOnKeyListener((v, keyCode, event) -> {
+                    if (keyCode == KeyEvent.KEYCODE_MENU && event.getAction() == KeyEvent.ACTION_UP) {
+                        optionsAction.onPlay(item, holder.play);
+                        return true;
+                    }
+                    return false;
+                });
+            } else {
+                holder.play.setOnLongClickListener(null);
+                holder.fav.setOnLongClickListener(null);
+                convertView.setOnLongClickListener(null);
+                holder.play.setOnKeyListener(null);
+                holder.fav.setOnKeyListener(null);
             }
             return convertView;
         }
@@ -5226,6 +5682,260 @@ public class MainActivity extends Activity {
 
     private String lastOpenedSeriesId = "";
 
+    private static final class VodCatalogResult {
+        final ArrayList<String[]> items = new ArrayList<>();
+        final LinkedHashMap<String, String> rawCatNames = new LinkedHashMap<>();
+        String problem;
+    }
+
+    private static final class SeriesDetailData {
+        String coverUrl = "";
+        String plot = "";
+        LinkedHashMap<String, ArrayList<String[]>> seasonsMap = new LinkedHashMap<>();
+        ArrayList<String[]> allFlattened = new ArrayList<>();
+        long fetchedAtMs = 0L;
+    }
+
+    private VodCatalogResult fetchCombinedVodCatalogData(boolean series, boolean forceRefresh) {
+        VodCatalogResult mem = !forceRefresh ? (series ? seriesCatalogMemoryCache : moviesCatalogMemoryCache) : null;
+        if (mem != null && !mem.items.isEmpty()) return mem;
+        final android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        final int catalogSchemaVersion = 2;
+        VodCatalogResult res = new VodCatalogResult();
+        String xtreamProblem = null;
+
+        if (!providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty()) {
+            try {
+                String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
+                String action = series ? "get_series" : "get_vod_streams";
+                String catAction = series ? "get_series_categories" : "get_vod_categories";
+                long savedAt = prefs.getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
+                int cachedSchema = prefs.getInt(series ? "series_catalog_schema" : "movies_catalog_schema", 1);
+                boolean canUseCache = !forceRefresh && savedAt > 0L && cachedSchema >= catalogSchemaVersion
+                    && readMediaCategoryCache(res.rawCatNames, series)
+                    && readMediaCatalogCache(res.items, series);
+                if (!canUseCache) {
+                    res.items.clear();
+                    res.rawCatNames.clear();
+                    try {
+                        HttpURLConnection catConn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + catAction);
+                        try (JsonReader catReader = new JsonReader(new InputStreamReader(catConn.getInputStream(), StandardCharsets.UTF_8))) {
+                            catReader.setLenient(true);
+                            if (catReader.peek() == JsonToken.BEGIN_ARRAY) {
+                                catReader.beginArray();
+                                while (catReader.hasNext()) {
+                                    if (catReader.peek() != JsonToken.BEGIN_OBJECT) { catReader.skipValue(); continue; }
+                                    String cid = "";
+                                    String cname = "";
+                                    catReader.beginObject();
+                                    while (catReader.hasNext()) {
+                                        String key = catReader.nextName();
+                                        if ("category_id".equals(key)) cid = readJsonScalar(catReader);
+                                        else if ("category_name".equals(key)) cname = readJsonScalar(catReader);
+                                        else catReader.skipValue();
+                                    }
+                                    catReader.endObject();
+                                    if (!cid.isEmpty() && !cname.isEmpty()) res.rawCatNames.put(cid, cname);
+                                }
+                                catReader.endArray();
+                            }
+                        } finally {
+                            catConn.disconnect();
+                        }
+                    } catch (Exception ignored) { }
+                    writeMediaCategoryCache(res.rawCatNames, series);
+
+                    String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
+                    HttpURLConnection conn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + action);
+                    try (JsonReader reader = new JsonReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        reader.setLenient(true);
+                        if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                            reader.beginArray();
+                            int seqIdx = 0;
+                            while (reader.hasNext()) {
+                                if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
+                                seqIdx++;
+                                String id = "";
+                                String name = series ? "Unnamed series" : "Unnamed movie";
+                                String category = "";
+                                String logo = "";
+                                String ext = "mp4";
+                                String addedRaw = "";
+                                String lastModRaw = "";
+                                String releaseDate = "";
+                                String ratingRaw = "";
+                                String rating5Raw = "";
+                                String numStr = "";
+                                String genre = "";
+                                reader.beginObject();
+                                while (reader.hasNext()) {
+                                    String key = reader.nextName();
+                                    if ((series ? "series_id" : "stream_id").equals(key)) id = readJsonScalar(reader);
+                                    else if ("name".equals(key)) {
+                                        String val = readJsonScalar(reader);
+                                        if (!val.isEmpty()) name = val;
+                                    } else if ("category_id".equals(key)) category = readJsonScalar(reader);
+                                    else if ((series ? "cover" : "stream_icon").equals(key)) logo = readJsonScalar(reader);
+                                    else if (logo.isEmpty() && ("movie_image".equals(key) || "cover".equals(key))) logo = readJsonScalar(reader);
+                                    else if ("container_extension".equals(key)) {
+                                        String val = readJsonScalar(reader);
+                                        if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
+                                    } else if ("added".equals(key)) addedRaw = readJsonScalar(reader);
+                                    else if ("last_modified".equals(key)) lastModRaw = readJsonScalar(reader);
+                                    else if ("releaseDate".equals(key) || "release_date".equals(key) || "releasedate".equals(key) || ("year".equals(key) && releaseDate.isEmpty())) {
+                                        String val = readJsonScalar(reader);
+                                        if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) releaseDate = val;
+                                    } else if ("rating".equals(key)) ratingRaw = readJsonScalar(reader);
+                                    else if ("rating_5based".equals(key)) rating5Raw = readJsonScalar(reader);
+                                    else if ("num".equals(key)) numStr = readJsonScalar(reader);
+                                    else if ("genre".equals(key)) genre = readJsonScalar(reader);
+                                    else reader.skipValue();
+                                }
+                                reader.endObject();
+                                if (id.isEmpty()) continue;
+                                String url = series ? id : moviePrefix + id + "." + ext;
+                                String addedTs = series ? (!lastModRaw.isEmpty() ? lastModRaw : addedRaw) : (!addedRaw.isEmpty() ? addedRaw : lastModRaw);
+                                String rating10 = normalizeRating10(ratingRaw, rating5Raw);
+                                String orderStr = numStr.isEmpty() ? String.valueOf(seqIdx) : numStr;
+                                res.items.add(new String[]{name, category, url, logo, ext, id, addedTs, releaseDate, rating10, orderStr, genre});
+                            }
+                            reader.endArray();
+                        }
+                    } finally {
+                        conn.disconnect();
+                    }
+                    if (writeMediaCatalogCache(res.items, series)) {
+                        prefs.edit()
+                            .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis())
+                            .putInt(series ? "series_catalog_schema" : "movies_catalog_schema", catalogSchemaVersion)
+                            .apply();
+                    }
+                }
+            } catch (Exception e) {
+                if (res.items.isEmpty()) {
+                    readMediaCategoryCache(res.rawCatNames, series);
+                    readMediaCatalogCache(res.items, series);
+                }
+                if (res.items.isEmpty()) xtreamProblem = safeError(e);
+            }
+        }
+
+        boolean hasM3uSource = false;
+        LinkedHashMap<String, java.util.TreeMap<Integer, ArrayList<String[]>>> m3uShowBuckets = new LinkedHashMap<>();
+        LinkedHashMap<String, String> m3uSeriesCat = new LinkedHashMap<>();
+        LinkedHashMap<String, String> m3uSeriesLogo = new LinkedHashMap<>();
+        LinkedHashMap<String, String> m3uSeriesTitle = new LinkedHashMap<>();
+        int seqIdx = res.items.size();
+
+        for (PlaylistStore.PlaylistSource src : playlists) {
+            if (!src.enabled || !src.isM3u() || src.m3uUrl.isEmpty()) continue;
+            hasM3uSource = true;
+            try {
+                ArrayList<String[]> m3uRows = PlaylistStore.loadM3uSource(this, src, 24L * 3600L * 1000L, forceRefresh);
+                for (String[] row : m3uRows) {
+                    String entryName = row[0] == null ? "" : row[0].trim();
+                    String rawGroup = row.length > 1 && row[1] != null ? row[1].trim() : "";
+                    String streamUrl = row.length > 2 && row[2] != null ? row[2].trim() : "";
+                    String logo = row.length > 3 && row[3] != null ? row[3].trim() : "";
+                    if (streamUrl.isEmpty() || entryName.isEmpty()) continue;
+
+                    PlaylistStore.M3uEpisodeMatch epMatch = PlaylistStore.classifyM3uEpisode(entryName, rawGroup, streamUrl);
+                    if (epMatch != null) {
+                        if (series) {
+                            String showTitle = (epMatch.seriesName == null || epMatch.seriesName.trim().isEmpty())
+                                ? entryName : epMatch.seriesName.trim();
+                            String normKey = normalizeSearchText(showTitle);
+                            String sid = "m3u_series:" + (normKey.isEmpty() ? Integer.toHexString(showTitle.hashCode()) : normKey);
+                            String grp = rawGroup.isEmpty() ? (src.name + " • TV Shows") : rawGroup;
+                            String cid = "m3u_cat:" + grp;
+                            if (!res.rawCatNames.containsKey(cid)) res.rawCatNames.put(cid, grp);
+                            m3uSeriesCat.putIfAbsent(sid, cid);
+                            if (!logo.isEmpty() && !m3uSeriesLogo.containsKey(sid)) m3uSeriesLogo.put(sid, logo);
+                            m3uSeriesTitle.putIfAbsent(sid, showTitle);
+                            m3uShowBuckets
+                                .computeIfAbsent(sid, k -> new java.util.TreeMap<>())
+                                .computeIfAbsent(epMatch.seasonNum, k -> new ArrayList<>())
+                                .add(new String[]{
+                                    String.valueOf(epMatch.episodeNum),
+                                    epMatch.episodeTitle,
+                                    streamUrl,
+                                    epMatch.ext
+                                });
+                        }
+                    } else if (!series && PlaylistStore.isM3uMovieEntry(rawGroup, streamUrl)) {
+                        seqIdx++;
+                        String grp = rawGroup.isEmpty() ? (src.name + " • Movies") : rawGroup;
+                        String cid = "m3u_cat:" + grp;
+                        if (!res.rawCatNames.containsKey(cid)) res.rawCatNames.put(cid, grp);
+                        String ext = "mp4";
+                        int dot = streamUrl.lastIndexOf('.');
+                        int q = streamUrl.indexOf('?', Math.max(0, dot));
+                        if (dot > 0) {
+                            String rawExt = (q > dot ? streamUrl.substring(dot + 1, q) : streamUrl.substring(dot + 1)).toLowerCase(Locale.ROOT);
+                            if (rawExt.length() >= 2 && rawExt.length() <= 5) ext = rawExt;
+                        }
+                        String mid = "m3u_mov_" + Math.abs(streamUrl.hashCode());
+                        res.items.add(new String[]{entryName, cid, streamUrl, logo, ext, mid, "", "", "", String.valueOf(seqIdx), ""});
+                    }
+                }
+            } catch (Exception e) {
+                if (res.items.isEmpty() && xtreamProblem == null) xtreamProblem = safeError(e);
+            }
+        }
+
+        if (series && !m3uShowBuckets.isEmpty()) {
+            LinkedHashMap<String, SeriesDetailData> builtSeriesMap = new LinkedHashMap<>();
+            for (java.util.Map.Entry<String, java.util.TreeMap<Integer, ArrayList<String[]>>> se : m3uShowBuckets.entrySet()) {
+                String sid = se.getKey();
+                String showTitle = m3uSeriesTitle.getOrDefault(sid, "TV Show");
+                String cover = m3uSeriesLogo.getOrDefault(sid, "");
+                String cid = m3uSeriesCat.getOrDefault(sid, "");
+                SeriesDetailData data = new SeriesDetailData();
+                data.coverUrl = cover;
+                data.fetchedAtMs = System.currentTimeMillis();
+                for (java.util.Map.Entry<Integer, ArrayList<String[]>> seasonEntry : se.getValue().entrySet()) {
+                    String seasonKey = String.valueOf(seasonEntry.getKey());
+                    ArrayList<String[]> rawEps = seasonEntry.getValue();
+                    rawEps.sort((a, b) -> Integer.compare(
+                        (int) parseLongSafe(a[0], 0L),
+                        (int) parseLongSafe(b[0], 0L)));
+                    ArrayList<String[]> epRows = new ArrayList<>(rawEps.size());
+                    for (String[] rawEp : rawEps) {
+                        String epNum = rawEp[0];
+                        String epTitle = rawEp[1];
+                        String epUrl = rawEp[2];
+                        String epExt = rawEp[3];
+                        String fullLabel = showTitle + " • S" + seasonKey + "E" + epNum + " • " + epTitle;
+                        String subMeta = epExt.toUpperCase(Locale.ROOT);
+                        int flatIdx = data.allFlattened.size();
+                        data.allFlattened.add(new String[]{epNum, epTitle, epUrl, subMeta, fullLabel, "0"});
+                        epRows.add(new String[]{epNum, epTitle, epUrl, subMeta, fullLabel, String.valueOf(flatIdx), "0", seasonKey});
+                    }
+                    if (!epRows.isEmpty()) data.seasonsMap.put(seasonKey, epRows);
+                }
+                if (!data.allFlattened.isEmpty()) {
+                    builtSeriesMap.put(sid, data);
+                    seqIdx++;
+                    res.items.add(new String[]{showTitle, cid, sid, cover, "mp4", sid, "", "", "", String.valueOf(seqIdx), ""});
+                }
+            }
+            m3uSeriesDetailMap.putAll(builtSeriesMap);
+        }
+
+        if (res.items.isEmpty()) {
+            if (xtreamProblem != null) {
+                res.problem = xtreamProblem;
+            } else if (providerServer.isEmpty() && !hasM3uSource) {
+                res.problem = "Connect an Xtream Codes or M3U playlist in Sources to browse "
+                    + (series ? "series" : "movies") + ".";
+            }
+        } else {
+            if (series) seriesCatalogMemoryCache = res;
+            else moviesCatalogMemoryCache = res;
+        }
+        return res;
+    }
+
     private void loadProviderCatalog(boolean series) {
         String section = series ? "SERIES" : "MOVIES";
         activeBrowseSection = section;
@@ -5242,127 +5952,10 @@ public class MainActivity extends Activity {
         final boolean stripPrefixes = prefs.getBoolean("strip_group_prefixes", false);
 
         playlistExecutor.execute(() -> {
-            final int catalogSchemaVersion = 2;
-            ArrayList<String[]> items = new ArrayList<>();
-            LinkedHashMap<String, String> rawCatNames = new LinkedHashMap<>();
-            String problem = null;
-            if (providerServer.isEmpty()) {
-                problem = "Connect an Xtream Codes account in Sources to browse " + section.toLowerCase(Locale.ROOT) + ".";
-            } else {
-                try {
-                    String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
-                    String action = series ? "get_series" : "get_vod_streams";
-                    String catAction = series ? "get_series_categories" : "get_vod_categories";
-                    long savedAt = prefs.getLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", 0L);
-                    int cachedSchema = prefs.getInt(series ? "series_catalog_schema" : "movies_catalog_schema", 1);
-                    boolean canUseCache = savedAt > 0L && cachedSchema >= catalogSchemaVersion
-                        && readMediaCategoryCache(rawCatNames, series)
-                        && readMediaCatalogCache(items, series);
-                    if (!canUseCache) {
-                        items.clear();
-                        rawCatNames.clear();
-                        try {
-                            HttpURLConnection catConn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + catAction);
-                            try (JsonReader catReader = new JsonReader(new InputStreamReader(catConn.getInputStream(), StandardCharsets.UTF_8))) {
-                                catReader.setLenient(true);
-                                if (catReader.peek() == JsonToken.BEGIN_ARRAY) {
-                                    catReader.beginArray();
-                                    while (catReader.hasNext()) {
-                                        if (catReader.peek() != JsonToken.BEGIN_OBJECT) { catReader.skipValue(); continue; }
-                                        String cid = "";
-                                        String cname = "";
-                                        catReader.beginObject();
-                                        while (catReader.hasNext()) {
-                                            String key = catReader.nextName();
-                                            if ("category_id".equals(key)) cid = readJsonScalar(catReader);
-                                            else if ("category_name".equals(key)) cname = readJsonScalar(catReader);
-                                            else catReader.skipValue();
-                                        }
-                                        catReader.endObject();
-                                        if (!cid.isEmpty() && !cname.isEmpty()) rawCatNames.put(cid, cname);
-                                    }
-                                    catReader.endArray();
-                                }
-                            } finally {
-                                catConn.disconnect();
-                            }
-                        } catch (Exception ignored) { }
-                        writeMediaCategoryCache(rawCatNames, series);
-
-                        String moviePrefix = providerServer + "/movie/" + pathPart(providerUser) + "/" + pathPart(providerPass) + "/";
-                        HttpURLConnection conn = openHttpGet(providerServer + "/player_api.php" + credentials + "&action=" + action);
-                        try (JsonReader reader = new JsonReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                            reader.setLenient(true);
-                            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
-                                reader.beginArray();
-                                int seqIdx = 0;
-                                while (reader.hasNext()) {
-                                    if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); continue; }
-                                    seqIdx++;
-                                    String id = "";
-                                    String name = series ? "Unnamed series" : "Unnamed movie";
-                                    String category = "";
-                                    String logo = "";
-                                    String ext = "mp4";
-                                    String addedRaw = "";
-                                    String lastModRaw = "";
-                                    String releaseDate = "";
-                                    String ratingRaw = "";
-                                    String rating5Raw = "";
-                                    String numStr = "";
-                                    String genre = "";
-                                    reader.beginObject();
-                                    while (reader.hasNext()) {
-                                        String key = reader.nextName();
-                                        if ((series ? "series_id" : "stream_id").equals(key)) id = readJsonScalar(reader);
-                                        else if ("name".equals(key)) {
-                                            String val = readJsonScalar(reader);
-                                            if (!val.isEmpty()) name = val;
-                                        } else if ("category_id".equals(key)) category = readJsonScalar(reader);
-                                        else if ((series ? "cover" : "stream_icon").equals(key)) logo = readJsonScalar(reader);
-                                        else if (logo.isEmpty() && ("movie_image".equals(key) || "cover".equals(key))) logo = readJsonScalar(reader);
-                                        else if ("container_extension".equals(key)) {
-                                            String val = readJsonScalar(reader);
-                                            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) ext = val;
-                                        } else if ("added".equals(key)) addedRaw = readJsonScalar(reader);
-                                        else if ("last_modified".equals(key)) lastModRaw = readJsonScalar(reader);
-                                        else if ("releaseDate".equals(key) || "release_date".equals(key) || "releasedate".equals(key) || ("year".equals(key) && releaseDate.isEmpty())) {
-                                            String val = readJsonScalar(reader);
-                                            if (!val.isEmpty() && !"null".equalsIgnoreCase(val)) releaseDate = val;
-                                        } else if ("rating".equals(key)) ratingRaw = readJsonScalar(reader);
-                                        else if ("rating_5based".equals(key)) rating5Raw = readJsonScalar(reader);
-                                        else if ("num".equals(key)) numStr = readJsonScalar(reader);
-                                        else if ("genre".equals(key)) genre = readJsonScalar(reader);
-                                        else reader.skipValue();
-                                    }
-                                    reader.endObject();
-                                    if (id.isEmpty()) continue;
-                                    String url = series ? id : moviePrefix + id + "." + ext;
-                                    String addedTs = series ? (!lastModRaw.isEmpty() ? lastModRaw : addedRaw) : (!addedRaw.isEmpty() ? addedRaw : lastModRaw);
-                                    String rating10 = normalizeRating10(ratingRaw, rating5Raw);
-                                    String orderStr = numStr.isEmpty() ? String.valueOf(seqIdx) : numStr;
-                                    items.add(new String[]{name, category, url, logo, ext, id, addedTs, releaseDate, rating10, orderStr, genre});
-                                }
-                                reader.endArray();
-                            }
-                        } finally {
-                            conn.disconnect();
-                        }
-                        if (writeMediaCatalogCache(items, series)) {
-                            prefs.edit()
-                                .putLong(series ? "series_catalog_saved_at" : "movies_catalog_saved_at", System.currentTimeMillis())
-                                .putInt(series ? "series_catalog_schema" : "movies_catalog_schema", catalogSchemaVersion)
-                                .apply();
-                        }
-                    }
-                } catch (Exception e) {
-                    if (items.isEmpty()) {
-                        readMediaCategoryCache(rawCatNames, series);
-                        readMediaCatalogCache(items, series);
-                    }
-                    if (items.isEmpty()) problem = safeError(e);
-                }
-            }
+            VodCatalogResult catalog = fetchCombinedVodCatalogData(series, false);
+            ArrayList<String[]> items = catalog.items;
+            LinkedHashMap<String, String> rawCatNames = catalog.rawCatNames;
+            String problem = catalog.problem;
 
             LinkedHashMap<String, String> cleanCatNames = new LinkedHashMap<>();
             for (java.util.Map.Entry<String, String> ce : rawCatNames.entrySet()) {
@@ -5446,7 +6039,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (allEntries.isEmpty()) {
-                    status.setText("Your provider returned no " + section.toLowerCase(Locale.ROOT) + ".");
+                    status.setText("Your playlists returned no " + section.toLowerCase(Locale.ROOT) + ".");
                     page.addView(status, sp);
                     return;
                 }
@@ -5540,11 +6133,63 @@ public class MainActivity extends Activity {
                 };
 
                 final ArrayList<String[]> displayItems = new ArrayList<>(initialDisplay);
+                final MediaListAdapter[] adapterRef = new MediaListAdapter[1];
+                final MediaRowAction vodRowOptions = (item, btn) -> {
+                    String name = item[0];
+                    String url = item[2];
+                    String logoUrl = item.length > 3 ? item[3] : "";
+                    boolean isFav = favourites.contains(name);
+                    if (series) {
+                        String[] opts = {
+                            "📺  Open Seasons & Episodes",
+                            isFav ? "☆  Remove from My List" : "★  Add to My List"
+                        };
+                        ThemeDialogs.showMenu(MainActivity.this, "📺", name, opts, -1, which -> {
+                            if (which == 0) {
+                                loadSeriesEpisodes(name, url, "SERIES");
+                            } else if (which == 1) {
+                                setChannelFavourite(name, url, logoUrl, url, "TV Show", !isFav);
+                                if (adapterRef[0] != null) adapterRef[0].notifyDataSetChanged();
+                                Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                            }
+                        }, "CLOSE");
+                    } else {
+                        PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
+                        boolean isWatched = prog != null && prog.watched;
+                        String[] opts = {
+                            "▶  Play / Resume",
+                            "↻  Start Over",
+                            isFav ? "☆  Remove from My List" : "★  Add to My List",
+                            isWatched ? "○  Mark Unwatched" : "✓  Mark Watched"
+                        };
+                        ThemeDialogs.showMenu(MainActivity.this, "🎬", name, opts, -1, which -> {
+                            if (which == 0) {
+                                currentSeriesEpisodes.clear();
+                                currentSeriesEpisodeIndex = -1;
+                                playMediaWithResumeCheck(name, url, 0L, false);
+                            } else if (which == 1) {
+                                currentSeriesEpisodes.clear();
+                                currentSeriesEpisodeIndex = -1;
+                                playVodStreamWithSeek(name, url, 0, 0L, 0L, false);
+                            } else if (which == 2) {
+                                setChannelFavourite(name, url, logoUrl, "", "Movie", !isFav);
+                                if (adapterRef[0] != null) adapterRef[0].notifyDataSetChanged();
+                                Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                            } else if (which == 3) {
+                                PlaylistStore.markVodWatched(prefs, url, !isWatched, prog != null ? prog.durationMs : 60000L);
+                                if (adapterRef[0] != null) adapterRef[0].reloadVodProgress();
+                                Toast.makeText(MainActivity.this, !isWatched ? "Marked watched" : "Marked unwatched", Toast.LENGTH_SHORT).show();
+                            }
+                        }, "CLOSE");
+                    }
+                };
                 final MediaListAdapter adapter = new MediaListAdapter(displayItems, false, series,
                     series ? (item, btn) -> {
                         lastOpenedSeriesId = item[2];
-                        loadSeriesEpisodes(item[0], item[2]);
-                    } : null);
+                        loadSeriesEpisodes(item[0], item[2], "SERIES");
+                    } : null,
+                    vodRowOptions);
+                adapterRef[0] = adapter;
 
                 ListView listView = createChannelListView();
                 LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, 0, 1f);
@@ -5639,7 +6284,7 @@ public class MainActivity extends Activity {
                 listView.setAdapter(adapter);
 
                 int targetIdx = 0;
-                String matchTarget = series ? lastOpenedSeriesId : lastPlayedChannelUrl;
+                String matchTarget = series ? lastOpenedSeriesId : lastOpenedVodUrl;
                 if (!matchTarget.isEmpty()) {
                     for (int i = 0; i < displayItems.size(); i++) {
                         if (displayItems.get(i)[2].equals(matchTarget)) {
@@ -5663,100 +6308,215 @@ public class MainActivity extends Activity {
     private String lastOpenedSeriesSeason = "";
 
     private void playMediaWithResumeCheck(String title, String url) {
+        playMediaWithResumeCheck(title, url, 0L, false);
+    }
+
+    private void playMediaWithResumeCheck(String title, String url, long expectedDurMs) {
+        playMediaWithResumeCheck(title, url, expectedDurMs, false);
+    }
+
+    private void playMediaWithResumeCheck(String title, String url, long expectedDurMs, boolean keepSeriesQueue) {
         android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
         if (prog != null && prog.hasResumePoint()) {
-            ThemeDialogs.showMessage(this, "▶", title,
+            ThemeDialogs.showResumePrompt(this, title,
                 "Continue watching from " + PlaylistStore.formatDurationMs(prog.positionMs)
                 + (prog.durationMs > 0 ? " / " + PlaylistStore.formatDurationMs(prog.durationMs) : "") + "?",
-                "RESUME", () -> playDemoWithSeek(title, url, 0, prog.positionMs),
-                "START OVER", () -> playDemoWithSeek(title, url, 0, 0L),
-                "CANCEL", null);
+                "RESUME", () -> playVodStreamWithSeek(title, url, 0, prog.positionMs, expectedDurMs, keepSeriesQueue),
+                "START OVER", () -> playVodStreamWithSeek(title, url, 0, 0L, expectedDurMs, keepSeriesQueue));
         } else {
-            playDemoWithSeek(title, url, 0, 0L);
+            playVodStreamWithSeek(title, url, 0, 0L, expectedDurMs, keepSeriesQueue);
         }
     }
 
+    private long parseVodDurationMs(JSONObject epInfo, String durStr) {
+        if (epInfo != null) {
+            long secs = epInfo.optLong("duration_secs", 0L);
+            if (secs > 0L) return secs * 1000L;
+        }
+        if (durStr == null) return 0L;
+        String clean = durStr.trim();
+        if (clean.isEmpty()) return 0L;
+        try {
+            if (clean.contains(":")) {
+                String[] parts = clean.split(":");
+                if (parts.length == 3) {
+                    long h = Long.parseLong(parts[0].trim());
+                    long m = Long.parseLong(parts[1].trim());
+                    long s = Long.parseLong(parts[2].trim());
+                    return Math.max(0L, (h * 3600L + m * 60L + s) * 1000L);
+                } else if (parts.length == 2) {
+                    long m = Long.parseLong(parts[0].trim());
+                    long s = Long.parseLong(parts[1].trim());
+                    return Math.max(0L, (m * 60L + s) * 1000L);
+                }
+            }
+            String digits = clean.replaceAll("[^0-9]", "");
+            if (!digits.isEmpty()) {
+                long v = Long.parseLong(digits);
+                if (v > 0L) return v <= 300L ? v * 60000L : v * 1000L;
+            }
+        } catch (Exception ignored) { }
+        return 0L;
+    }
+
     private void loadSeriesEpisodes(String seriesName, String seriesId) {
-        lastOpenedSeriesId = seriesId;
-        lastOpenedSeriesName = seriesName;
-        Dialog loading = ThemeDialogs.showLoading(this, seriesName, "Loading seasons and episodes…");
+        String back = ("SERIES_DETAIL".equals(activeBrowseSection) && !lastOpenedSeriesBack.isEmpty())
+            ? lastOpenedSeriesBack
+            : ("SEARCH".equals(activeBrowseSection) || "FAVOURITES".equals(activeBrowseSection) ? activeBrowseSection : "SERIES");
+        loadSeriesEpisodes(seriesName, seriesId, back);
+    }
+
+    private void loadSeriesEpisodes(String seriesName, String seriesId, String returnSection) {
+        final String safeName = seriesName == null ? "" : seriesName;
+        final String safeId = seriesId == null ? "" : seriesId;
+        final String backTarget = (returnSection == null || returnSection.isEmpty() || "SERIES_DETAIL".equals(returnSection))
+            ? "SERIES" : returnSection;
+        lastOpenedSeriesId = safeId;
+        lastOpenedSeriesName = safeName;
+        lastOpenedSeriesBack = backTarget;
+        lastInteractedMediaKey = "S:" + safeId + "|" + safeName;
+        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+            .putString("last_opened_series_id", safeId)
+            .putString("last_opened_series_name", safeName)
+            .putString("last_opened_series_back", backTarget)
+            .apply();
+
+        final boolean isM3uSeries = safeId.startsWith("m3u_series:");
+        if (isM3uSeries) {
+            SeriesDetailData cachedM3u = m3uSeriesDetailMap.get(safeId);
+            if (cachedM3u != null) {
+                showSeriesDetailScreen(safeName, safeId, cachedM3u.coverUrl, cachedM3u.plot,
+                    backTarget, cachedM3u.seasonsMap, cachedM3u.allFlattened);
+                return;
+            }
+        } else {
+            String detailKey = providerServer + "|" + safeId;
+            SeriesDetailData cached = seriesDetailMemoryCache.get(detailKey);
+            if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < 15L * 60L * 1000L) {
+                showSeriesDetailScreen(safeName, safeId, cached.coverUrl, cached.plot,
+                    backTarget, cached.seasonsMap, cached.allFlattened);
+                return;
+            }
+        }
+
+        Dialog loading = ThemeDialogs.showLoading(this, safeName, "Loading seasons and episodes…");
         playlistExecutor.execute(() -> {
             LinkedHashMap<String, ArrayList<String[]>> seasonsMap = new LinkedHashMap<>();
             ArrayList<String[]> allFlattened = new ArrayList<>();
             String coverUrl = "";
+            String seriesPlot = "";
             String problem = null;
             try {
-                String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
-                JSONObject response = new JSONObject(httpGet(providerServer + "/player_api.php" + credentials
-                    + "&action=get_series_info&series_id=" + enc(seriesId)));
-                JSONObject infoObj = response.optJSONObject("info");
-                if (infoObj != null) coverUrl = infoObj.optString("cover", "");
-                JSONObject episodes = response.optJSONObject("episodes");
-                if (episodes != null) {
-                    ArrayList<String> seasonOrder = new ArrayList<>();
-                    JSONArray seasons = response.optJSONArray("seasons");
-                    if (seasons != null) {
-                        for (int s = 0; s < seasons.length(); s++) {
-                            JSONObject season = seasons.optJSONObject(s);
-                            if (season == null) continue;
-                            String sn = season.optString("season_number", season.optString("name", String.valueOf(s + 1)));
-                            if (episodes.has(sn) && !seasonOrder.contains(sn)) seasonOrder.add(sn);
+                if (isM3uSeries) {
+                    SeriesDetailData built = m3uSeriesDetailMap.get(safeId);
+                    if (built == null) {
+                        fetchCombinedVodCatalogData(true, false);
+                        built = m3uSeriesDetailMap.get(safeId);
+                    }
+                    if (built == null || built.allFlattened.isEmpty()) {
+                        problem = "No playable episodes found for this M3U TV show. Try refreshing playlists.";
+                    } else {
+                        coverUrl = built.coverUrl;
+                        seriesPlot = built.plot;
+                        seasonsMap.putAll(built.seasonsMap);
+                        allFlattened.addAll(built.allFlattened);
+                    }
+                } else {
+                    String credentials = "?username=" + enc(providerUser) + "&password=" + enc(providerPass);
+                    JSONObject response = new JSONObject(httpGet(providerServer + "/player_api.php" + credentials
+                        + "&action=get_series_info&series_id=" + enc(safeId)));
+                    JSONObject infoObj = response.optJSONObject("info");
+                    if (infoObj != null) {
+                        coverUrl = infoObj.optString("cover", "");
+                        seriesPlot = infoObj.optString("plot", "");
+                    }
+                    JSONObject episodes = response.optJSONObject("episodes");
+                    if (episodes != null) {
+                        ArrayList<String> seasonOrder = new ArrayList<>();
+                        JSONArray seasons = response.optJSONArray("seasons");
+                        if (seasons != null) {
+                            for (int s = 0; s < seasons.length(); s++) {
+                                JSONObject season = seasons.optJSONObject(s);
+                                if (season == null) continue;
+                                String sn = season.optString("season_number", season.optString("name", String.valueOf(s + 1)));
+                                if (episodes.has(sn) && !seasonOrder.contains(sn)) seasonOrder.add(sn);
+                            }
+                        }
+                        java.util.Iterator<String> keys = episodes.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            if (!seasonOrder.contains(k)) seasonOrder.add(k);
+                        }
+                        for (String seasonNum : seasonOrder) {
+                            JSONArray list = episodes.optJSONArray(seasonNum);
+                            if (list == null) continue;
+                            ArrayList<String[]> epRows = new ArrayList<>();
+                            for (int e = 0; e < list.length(); e++) {
+                                JSONObject ep = list.optJSONObject(e);
+                                if (ep == null) continue;
+                                String id = ep.optString("id", "");
+                                if (id.isEmpty()) continue;
+                                String epNum = ep.optString("episode_num", String.valueOf(e + 1));
+                                String title = ep.optString("title", ep.optString("name", "Episode " + epNum));
+                                String ext = ep.optString("container_extension", "mp4");
+                                if (ext.isEmpty() || "null".equalsIgnoreCase(ext)) ext = "mp4";
+                                JSONObject epInfo = ep.optJSONObject("info");
+                                String dur = epInfo != null ? epInfo.optString("duration", "") : "";
+                                long epDurMs = parseVodDurationMs(epInfo, dur);
+                                String durMeta = dur.isEmpty() && epDurMs > 0L ? PlaylistStore.formatDurationMs(epDurMs) : dur;
+                                String url = providerServer + "/series/" + pathPart(providerUser) + "/"
+                                    + pathPart(providerPass) + "/" + id + "." + ext;
+                                String fullLabel = safeName + " • S" + seasonNum + "E" + epNum + " • " + title;
+                                String subMeta = durMeta.isEmpty()
+                                    ? ext.toUpperCase(Locale.ROOT)
+                                    : durMeta + " • " + ext.toUpperCase(Locale.ROOT);
+                                int flatIdx = allFlattened.size();
+                                allFlattened.add(new String[]{epNum, title, url, subMeta, fullLabel, String.valueOf(epDurMs)});
+                                epRows.add(new String[]{epNum, title, url, subMeta, fullLabel, String.valueOf(flatIdx), String.valueOf(epDurMs), seasonNum});
+                            }
+                            if (!epRows.isEmpty()) seasonsMap.put(seasonNum, epRows);
                         }
                     }
-                    java.util.Iterator<String> keys = episodes.keys();
-                    while (keys.hasNext()) {
-                        String k = keys.next();
-                        if (!seasonOrder.contains(k)) seasonOrder.add(k);
-                    }
-                    for (String seasonNum : seasonOrder) {
-                        JSONArray list = episodes.optJSONArray(seasonNum);
-                        if (list == null) continue;
-                        ArrayList<String[]> epRows = new ArrayList<>();
-                        for (int e = 0; e < list.length(); e++) {
-                            JSONObject ep = list.optJSONObject(e);
-                            if (ep == null) continue;
-                            String id = ep.optString("id", "");
-                            if (id.isEmpty()) continue;
-                            String epNum = ep.optString("episode_num", String.valueOf(e + 1));
-                            String title = ep.optString("title", ep.optString("name", "Episode " + epNum));
-                            String ext = ep.optString("container_extension", "mp4");
-                            if (ext.isEmpty() || "null".equalsIgnoreCase(ext)) ext = "mp4";
-                            JSONObject epInfo = ep.optJSONObject("info");
-                            String dur = epInfo != null ? epInfo.optString("duration", "") : "";
-                            String url = providerServer + "/series/" + pathPart(providerUser) + "/"
-                                + pathPart(providerPass) + "/" + id + "." + ext;
-                            String fullLabel = seriesName + " • S" + seasonNum + "E" + epNum + " • " + title;
-                            int flatIdx = allFlattened.size();
-                            allFlattened.add(new String[]{fullLabel, url});
-                            // [0]=epNum, [1]=title, [2]=url, [3]=ext+duration, [4]=fullLabel, [5]=flatIndex
-                            epRows.add(new String[]{epNum, title, url, (dur.isEmpty() ? ext.toUpperCase(Locale.ROOT) : dur + " • " + ext.toUpperCase(Locale.ROOT)), fullLabel, String.valueOf(flatIdx)});
-                        }
-                        if (!epRows.isEmpty()) seasonsMap.put(seasonNum, epRows);
+                    if (allFlattened.isEmpty()) {
+                        problem = "Your provider returned no playable episodes for this series.";
+                    } else {
+                        SeriesDetailData detailData = new SeriesDetailData();
+                        detailData.coverUrl = coverUrl;
+                        detailData.plot = seriesPlot;
+                        detailData.seasonsMap = seasonsMap;
+                        detailData.allFlattened = allFlattened;
+                        detailData.fetchedAtMs = System.currentTimeMillis();
+                        seriesDetailMemoryCache.put(providerServer + "|" + safeId, detailData);
                     }
                 }
-                if (allFlattened.isEmpty()) problem = "Your provider returned no playable episodes for this series.";
             } catch (Exception e) {
                 problem = safeError(e);
             }
             final String error = problem;
             final String finalCover = coverUrl;
+            final String finalPlot = seriesPlot;
             runOnUiThread(() -> {
                 if (isFinishing()) return;
                 loading.dismiss();
                 if (error != null) {
-                    showInfo(seriesName, error);
+                    showInfo(safeName, error);
                     return;
                 }
-                showSeriesDetailScreen(seriesName, seriesId, finalCover, seasonsMap, allFlattened);
+                showSeriesDetailScreen(safeName, safeId, finalCover, finalPlot, backTarget, seasonsMap, allFlattened);
             });
         });
     }
 
     private void showSeriesDetailScreen(String seriesName, String seriesId, String coverUrl,
+            String seriesPlot, String returnSection,
             LinkedHashMap<String, ArrayList<String[]>> seasonsMap, ArrayList<String[]> allFlattened) {
         activeBrowseSection = "SERIES_DETAIL";
-        LinearLayout root = createRoot("SERIES");
+        final String backTarget = (returnSection == null || returnSection.isEmpty() || "SERIES_DETAIL".equals(returnSection))
+            ? "SERIES" : returnSection;
+        lastOpenedSeriesBack = backTarget;
+
+        LinearLayout root = createRoot("SEARCH".equals(backTarget) ? "SEARCH" : ("FAVOURITES".equals(backTarget) ? "FAVOURITES" : "SERIES"));
         LinearLayout contentPane = new LinearLayout(this);
         contentPane.setOrientation(LinearLayout.VERTICAL);
         contentPane.setBackgroundColor(BG);
@@ -5789,15 +6549,48 @@ public class MainActivity extends Activity {
         titleV.setEllipsize(TextUtils.TruncateAt.END);
         bText.addView(titleV);
 
-        TextView subV = text(seasonsMap.size() + " Season" + (seasonsMap.size() == 1 ? "" : "s")
-            + "  •  " + allFlattened.size() + " Episodes", 12, MUTED, false);
+        String subLine = seasonsMap.size() + " Season" + (seasonsMap.size() == 1 ? "" : "s")
+            + "  •  " + allFlattened.size() + " Episode" + (allFlattened.size() == 1 ? "" : "s")
+            + (seriesPlot != null && !seriesPlot.trim().isEmpty() ? "  •  " + seriesPlot.trim() : "");
+        TextView subV = text(subLine, 12, MUTED, false);
+        subV.setSingleLine(true);
+        subV.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams svLp = params(-1, -2);
         svLp.topMargin = dp(4);
         bText.addView(subV, svLp);
 
-        TextView backBtn = ThemeDialogs.pill(this, "◀  All TV Shows", PANEL_LIGHT, DIVIDER);
+        final boolean[] inMyList = {favourites.contains(seriesName)};
+        TextView favBtn = ThemeDialogs.pill(this,
+            inMyList[0] ? "★  In My List" : "☆  Add to My List",
+            inMyList[0] ? RED_DARK : PANEL_LIGHT,
+            inMyList[0] ? RED : DIVIDER);
+        favBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        favBtn.setOnFocusChangeListener((v, hasFocus) -> {
+            GradientDrawable bg = round(hasFocus ? RED : (inMyList[0] ? RED_DARK : PANEL_LIGHT), 8);
+            bg.setStroke(dp(hasFocus ? 2 : 1), hasFocus ? WHITE : (inMyList[0] ? RED : DIVIDER));
+            favBtn.setBackground(bg);
+        });
+        favBtn.setOnClickListener(v -> {
+            boolean nextFav = !inMyList[0];
+            inMyList[0] = nextFav;
+            setChannelFavourite(seriesName, seriesId, coverUrl, seriesId, "TV Show", nextFav);
+            favBtn.setText(nextFav ? "★  In My List" : "☆  Add to My List");
+            GradientDrawable bg = round(favBtn.hasFocus() ? RED : (nextFav ? RED_DARK : PANEL_LIGHT), 8);
+            bg.setStroke(dp(favBtn.hasFocus() ? 2 : 1), favBtn.hasFocus() ? WHITE : (nextFav ? RED : DIVIDER));
+            favBtn.setBackground(bg);
+            Toast.makeText(MainActivity.this, nextFav ? "Added to My List ★" : "Removed from My List", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams favLp = params(-2, -2);
+        favLp.rightMargin = dp(8);
+        banner.addView(favBtn, favLp);
+
+        String backLabel;
+        if ("SEARCH".equals(backTarget)) backLabel = "◀  Back to Search";
+        else if ("FAVOURITES".equals(backTarget)) backLabel = "◀  Back to My List";
+        else backLabel = "◀  Back to TV Shows";
+        TextView backBtn = ThemeDialogs.pill(this, backLabel, PANEL_LIGHT, DIVIDER);
         backBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        backBtn.setOnClickListener(v -> showSeries());
+        backBtn.setOnClickListener(v -> exitSeriesDetailBack());
         banner.addView(backBtn, params(-2, -2));
 
         View bannerDiv = new View(this);
@@ -5820,8 +6613,26 @@ public class MainActivity extends Activity {
         contentPane.addView(tabDiv, params(-1, 1));
 
         ArrayList<String> seasonKeys = new ArrayList<>(seasonsMap.keySet());
-        String initialSeason = (!lastOpenedSeriesSeason.isEmpty() && seasonsMap.containsKey(lastOpenedSeriesSeason))
-            ? lastOpenedSeriesSeason : seasonKeys.get(0);
+        String seasonFromVod = "";
+        if (!lastOpenedVodUrl.isEmpty()) {
+            for (String sk : seasonKeys) {
+                ArrayList<String[]> eps = seasonsMap.get(sk);
+                if (eps == null) continue;
+                for (String[] ep : eps) {
+                    if (lastOpenedVodUrl.equals(ep[2])) {
+                        seasonFromVod = sk;
+                        break;
+                    }
+                }
+                if (!seasonFromVod.isEmpty()) break;
+            }
+        }
+        String initialSeason = !seasonFromVod.isEmpty()
+            ? seasonFromVod
+            : ((!lastOpenedSeriesSeason.isEmpty() && seasonsMap.containsKey(lastOpenedSeriesSeason))
+                ? lastOpenedSeriesSeason : seasonKeys.get(0));
+        lastOpenedSeriesSeason = initialSeason;
+        prefs.edit().putString("last_opened_series_season", initialSeason).apply();
         final String[] activeSeason = {initialSeason};
         final ArrayList<String[]> visibleEpisodes = new ArrayList<>(seasonsMap.get(initialSeason));
 
@@ -5897,6 +6708,34 @@ public class MainActivity extends Activity {
         epList.setAdapter(epAdapter);
 
         final ArrayList<TextView> tabButtons = new ArrayList<>();
+        final Runnable refreshSeasonTabs = () -> {
+            for (TextView tb : tabButtons) {
+                String sk = String.valueOf(tb.getTag());
+                boolean act = sk.equals(activeSeason[0]);
+                ArrayList<String[]> sEps = seasonsMap.get(sk);
+                int total = sEps == null ? 0 : sEps.size();
+                int watchedCount = 0;
+                if (sEps != null) {
+                    for (String[] sEp : sEps) {
+                        PlaylistStore.VodProgress p = progressMap.get(sEp[2]);
+                        if (p != null && p.watched) watchedCount++;
+                    }
+                }
+                String label = "Season " + sk;
+                if (total > 0 && watchedCount == total) {
+                    label += "  (" + total + " ✓)";
+                } else if (watchedCount > 0) {
+                    label += "  (" + watchedCount + "/" + total + ")";
+                } else if (total > 0) {
+                    label += "  (" + total + ")";
+                }
+                tb.setText(label);
+                GradientDrawable bg = round(tb.hasFocus() ? RED : (act ? RED_DARK : PANEL_LIGHT), 8);
+                bg.setStroke(dp(tb.hasFocus() ? 2 : 1), tb.hasFocus() ? WHITE : (act ? RED : DIVIDER));
+                tb.setBackground(bg);
+            }
+        };
+
         for (String sk : seasonKeys) {
             boolean active = sk.equals(activeSeason[0]);
             TextView tab = ThemeDialogs.pill(this, "Season " + sk, active ? RED_DARK : PANEL_LIGHT, active ? RED : DIVIDER);
@@ -5907,74 +6746,151 @@ public class MainActivity extends Activity {
             seasonRow.addView(tab, tp);
             tab.setTag(sk);
             tabButtons.add(tab);
+            tab.setOnFocusChangeListener((v, hasFocus) -> {
+                boolean act = sk.equals(activeSeason[0]);
+                GradientDrawable bg = round(hasFocus ? RED : (act ? RED_DARK : PANEL_LIGHT), 8);
+                bg.setStroke(dp(hasFocus ? 2 : 1), hasFocus ? WHITE : (act ? RED : DIVIDER));
+                tab.setBackground(bg);
+            });
             tab.setOnClickListener(v -> {
                 activeSeason[0] = sk;
                 lastOpenedSeriesSeason = sk;
-                for (TextView tb : tabButtons) {
-                    boolean act = sk.equals(tb.getTag());
-                    GradientDrawable bg = round(act ? RED_DARK : PANEL_LIGHT, 8);
-                    bg.setStroke(dp(1), act ? RED : DIVIDER);
-                    tb.setBackground(bg);
-                }
+                prefs.edit().putString("last_opened_series_season", sk).apply();
+                refreshSeasonTabs.run();
                 visibleEpisodes.clear();
                 visibleEpisodes.addAll(seasonsMap.get(sk));
                 epAdapter.notifyDataSetChanged();
                 epList.setSelection(0);
             });
         }
+        refreshSeasonTabs.run();
+
+        final int[] focusedEpPos = {0};
+        epList.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                focusedEpPos[0] = position;
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        });
 
         epList.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= visibleEpisodes.size()) return;
+            focusedEpPos[0] = position;
             String[] ep = visibleEpisodes.get(position);
+            lastOpenedSeriesSeason = activeSeason[0];
+            prefs.edit().putString("last_opened_series_season", activeSeason[0]).apply();
             currentSeriesEpisodes.clear();
             currentSeriesEpisodes.addAll(allFlattened);
             try { currentSeriesEpisodeIndex = Integer.parseInt(ep[5]); }
             catch (Exception ignored) { currentSeriesEpisodeIndex = -1; }
-            playMediaWithResumeCheck(ep[4], ep[2]);
+            long epDurMs = 0L;
+            if (ep.length > 6 && ep[6] != null && !ep[6].isEmpty()) {
+                try { epDurMs = Long.parseLong(ep[6]); } catch (Exception ignored) { }
+            }
+            playMediaWithResumeCheck(ep[4], ep[2], epDurMs, true);
         });
 
-        epList.setOnItemLongClickListener((parent, view, position, id) -> {
-            if (position < 0 || position >= visibleEpisodes.size()) return false;
-            String[] ep = visibleEpisodes.get(position);
+        final java.util.function.IntConsumer openEpOptions = position -> {
+            if (position < 0 || position >= visibleEpisodes.size()) return;
+            final int epPos = position;
+            String[] ep = visibleEpisodes.get(epPos);
             String epUrl = ep[2];
+            long epDurMs = 0L;
+            if (ep.length > 6 && ep[6] != null && !ep[6].isEmpty()) {
+                try { epDurMs = Long.parseLong(ep[6]); } catch (Exception ignored) { }
+            }
+            final long finalEpDurMs = epDurMs;
             PlaylistStore.VodProgress prog = progressMap.get(epUrl);
             boolean isWatched = prog != null && prog.watched;
+
+            ArrayList<String[]> curSeasonEps = seasonsMap.get(activeSeason[0]);
+            boolean allSeasonWatched = curSeasonEps != null && !curSeasonEps.isEmpty();
+            if (allSeasonWatched) {
+                for (String[] sEp : curSeasonEps) {
+                    PlaylistStore.VodProgress sp = progressMap.get(sEp[2]);
+                    if (sp == null || !sp.watched) {
+                        allSeasonWatched = false;
+                        break;
+                    }
+                }
+            }
+            final boolean markSeasonWatched = !allSeasonWatched;
             String[] opts = {
                 "▶  Play Episode",
                 "↻  Play from Beginning",
-                isWatched ? "○  Mark Unwatched" : "✓  Mark Watched"
+                isWatched ? "○  Mark Episode Unwatched" : "✓  Mark Episode Watched",
+                markSeasonWatched
+                    ? "✓  Mark Season " + activeSeason[0] + " Watched"
+                    : "○  Mark Season " + activeSeason[0] + " Unwatched"
             };
             ThemeDialogs.showMenu(this, "▥", ep[1], opts, -1, which -> {
                 if (which == 0) {
+                    lastOpenedSeriesSeason = activeSeason[0];
+                    prefs.edit().putString("last_opened_series_season", activeSeason[0]).apply();
                     currentSeriesEpisodes.clear();
                     currentSeriesEpisodes.addAll(allFlattened);
                     try { currentSeriesEpisodeIndex = Integer.parseInt(ep[5]); } catch (Exception ignored) { }
-                    playMediaWithResumeCheck(ep[4], epUrl);
+                    playMediaWithResumeCheck(ep[4], epUrl, finalEpDurMs, true);
                 } else if (which == 1) {
+                    lastOpenedSeriesSeason = activeSeason[0];
+                    prefs.edit().putString("last_opened_series_season", activeSeason[0]).apply();
                     currentSeriesEpisodes.clear();
                     currentSeriesEpisodes.addAll(allFlattened);
                     try { currentSeriesEpisodeIndex = Integer.parseInt(ep[5]); } catch (Exception ignored) { }
-                    playDemoWithSeek(ep[4], epUrl, 0, 0L);
+                    playVodStreamWithSeek(ep[4], epUrl, 0, 0L, finalEpDurMs, true);
                 } else if (which == 2) {
-                    PlaylistStore.saveVodProgress(prefs, epUrl, 0L, 0L, !isWatched);
+                    long knownDur = Math.max(finalEpDurMs, prog != null ? prog.durationMs : 0L);
+                    PlaylistStore.markVodWatched(prefs, epUrl, !isWatched, knownDur);
                     progressMap.clear();
                     progressMap.putAll(PlaylistStore.loadAllVodProgress(prefs));
                     epAdapter.notifyDataSetChanged();
+                    refreshSeasonTabs.run();
+                    epList.post(() -> {
+                        if (epPos >= 0 && epPos < visibleEpisodes.size()) {
+                            epList.setSelectionFromTop(epPos, dp(120));
+                            epList.requestFocus();
+                        }
+                    });
+                } else if (which == 3 && curSeasonEps != null) {
+                    for (String[] sEp : curSeasonEps) {
+                        long sDur = 0L;
+                        if (sEp.length > 6 && sEp[6] != null && !sEp[6].isEmpty()) {
+                            try { sDur = Long.parseLong(sEp[6]); } catch (Exception ignored) { }
+                        }
+                        PlaylistStore.VodProgress existing = progressMap.get(sEp[2]);
+                        long knownDur = Math.max(sDur, existing != null ? existing.durationMs : 0L);
+                        PlaylistStore.markVodWatched(prefs, sEp[2], markSeasonWatched, knownDur);
+                    }
+                    progressMap.clear();
+                    progressMap.putAll(PlaylistStore.loadAllVodProgress(prefs));
+                    epAdapter.notifyDataSetChanged();
+                    refreshSeasonTabs.run();
+                    Toast.makeText(MainActivity.this,
+                        markSeasonWatched ? "Season " + activeSeason[0] + " marked watched" : "Season " + activeSeason[0] + " marked unwatched",
+                        Toast.LENGTH_SHORT).show();
+                    epList.post(() -> {
+                        if (epPos >= 0 && epPos < visibleEpisodes.size()) {
+                            epList.setSelectionFromTop(epPos, dp(120));
+                            epList.requestFocus();
+                        }
+                    });
                 }
             }, "CANCEL");
-            return true;
-        });
+        };
+
+        attachTvListLongPressAndLeftNav(epList, null, () -> focusedEpPos[0], true, openEpOptions);
 
         setContentView(root);
         int restoreEpIdx = 0;
-        if (!lastPlayedChannelUrl.isEmpty()) {
+        if (!lastOpenedVodUrl.isEmpty()) {
             for (int i = 0; i < visibleEpisodes.size(); i++) {
-                if (visibleEpisodes.get(i)[2].equals(lastPlayedChannelUrl)) {
+                if (visibleEpisodes.get(i)[2].equals(lastOpenedVodUrl)) {
                     restoreEpIdx = i;
                     break;
                 }
             }
         }
+        focusedEpPos[0] = restoreEpIdx;
         final int targetEp = restoreEpIdx;
         epList.post(() -> {
             if (!isFinishing() && contentPane.getParent() != null && !visibleEpisodes.isEmpty()) {
@@ -6081,53 +6997,78 @@ public class MainActivity extends Activity {
         String streamId = prefs.getString("fav_id_" + name, "");
         String sourceLabel = prefs.getString("fav_src_" + name, "");
 
-        ProviderChannelData cache = providerChannelCache;
-        if (cache != null && cache.channels != null) {
-            String[] byUrl = null;
-            String[] byName = null;
-            for (String[] ch : cache.channels) {
-                if (ch[2].equals(url)) { byUrl = ch; break; }
-                if (byName == null && ch[0].equals(name)) byName = ch;
+        String srcLower = sourceLabel == null ? "" : sourceLabel.trim().toLowerCase(Locale.ROOT);
+        boolean looksLikeSeriesUrl = url != null && (url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://")));
+        boolean looksLikeMovieUrl = url != null && (url.contains("/movie/") || PlaylistStore.isM3uMovieEntry("", url));
+        boolean isSeriesFav = "tv show".equals(srcLower) || "series".equals(srcLower) || looksLikeSeriesUrl;
+        boolean isMovieFav = !isSeriesFav && ("movie".equals(srcLower) || "vod".equals(srcLower) || looksLikeMovieUrl);
+        String favType = isSeriesFav ? "SERIES" : (isMovieFav ? "MOVIE" : "LIVE");
+
+        if (!isSeriesFav && !isMovieFav) {
+            ProviderChannelData cache = providerChannelCache;
+            if (cache != null && cache.channels != null) {
+                String[] byUrl = null;
+                String[] byName = null;
+                for (String[] ch : cache.channels) {
+                    if (ch[2].equals(url)) { byUrl = ch; break; }
+                    if (byName == null && ch[0].equals(name)) byName = ch;
+                }
+                String[] hit = byUrl != null ? byUrl : byName;
+                if (hit != null) {
+                    if (logoUrl.isEmpty() && hit.length > 3) logoUrl = hit[3];
+                    if (streamId.isEmpty() && hit.length > 4) streamId = hit[4];
+                    if (sourceLabel.isEmpty() && hit.length > 7) sourceLabel = hit[7];
+                }
             }
-            String[] hit = byUrl != null ? byUrl : byName;
-            if (hit != null) {
-                if (logoUrl.isEmpty() && hit.length > 3) logoUrl = hit[3];
-                if (streamId.isEmpty() && hit.length > 4) streamId = hit[4];
-                if (sourceLabel.isEmpty() && hit.length > 7) sourceLabel = hit[7];
-            }
+        } else if (isSeriesFav && streamId.isEmpty() && url != null) {
+            streamId = url;
         }
 
         String xtServer = "";
         String xtUser = "";
         String xtPass = "";
-        String[] parsed = parseXtreamLiveCredentialsFromUrl(url);
-        if (parsed != null) {
-            xtServer = parsed[0];
-            xtUser = parsed[1];
-            xtPass = parsed[2];
-            if (streamId.isEmpty()) streamId = parsed[3];
-        } else if (!streamId.isEmpty() && !providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty()) {
-            xtServer = providerServer;
-            xtUser = providerUser;
-            xtPass = providerPass;
+        if (!isSeriesFav && !isMovieFav) {
+            String[] parsed = parseXtreamLiveCredentialsFromUrl(url);
+            if (parsed != null) {
+                xtServer = parsed[0];
+                xtUser = parsed[1];
+                xtPass = parsed[2];
+                if (streamId.isEmpty()) streamId = parsed[3];
+            } else if (!streamId.isEmpty() && !providerServer.isEmpty() && !providerUser.isEmpty() && !providerPass.isEmpty()) {
+                xtServer = providerServer;
+                xtUser = providerUser;
+                xtPass = providerPass;
+            }
         }
 
         String fallbackNow;
-        PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
-        if (prog != null && prog.watched) {
-            fallbackNow = "✓ Watched";
-        } else if (prog != null && prog.hasResumePoint()) {
-            fallbackNow = "▶ Resume " + PlaylistStore.formatDurationMs(prog.positionMs);
-        } else if (url != null && url.contains("/movie/")) {
-            fallbackNow = sourceLabel.isEmpty() ? "Movie • On Demand" : "Movie • " + sourceLabel;
-        } else if (!sourceLabel.isEmpty()) {
-            fallbackNow = "Live • " + sourceLabel;
-        } else if (!streamId.isEmpty()) {
-            fallbackNow = "Live TV • No guide listed";
+        if (isSeriesFav) {
+            if (!sourceLabel.isEmpty() && !"TV Show".equalsIgnoreCase(sourceLabel)) {
+                fallbackNow = "TV Show • " + sourceLabel;
+            } else {
+                fallbackNow = "TV Show • Seasons & Episodes";
+            }
+        } else if (isMovieFav) {
+            PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
+            if (prog != null && prog.watched) {
+                fallbackNow = "Movie • ✓ Watched";
+            } else if (prog != null && prog.hasResumePoint()) {
+                fallbackNow = "Movie • ▶ Resume " + PlaylistStore.formatDurationMs(prog.positionMs);
+            } else if (!sourceLabel.isEmpty() && !"Movie".equalsIgnoreCase(sourceLabel)) {
+                fallbackNow = "Movie • " + sourceLabel;
+            } else {
+                fallbackNow = "Movie • On Demand";
+            }
         } else {
-            fallbackNow = "Saved favourite";
+            if (!sourceLabel.isEmpty()) {
+                fallbackNow = "Live • " + sourceLabel;
+            } else if (!streamId.isEmpty()) {
+                fallbackNow = "Live TV • No guide listed";
+            } else {
+                fallbackNow = "Saved favourite";
+            }
         }
-        return new String[]{logoUrl, streamId, sourceLabel, fallbackNow, xtServer, xtUser, xtPass};
+        return new String[]{logoUrl, streamId, sourceLabel, fallbackNow, xtServer, xtUser, xtPass, favType};
     }
 
     private void attachTvListLongPressAndLeftNav(ListView listView, Runnable onDpadLeft,
@@ -6259,7 +7200,7 @@ public class MainActivity extends Activity {
             if (url != null && !url.isEmpty()) items.add(new String[]{name, "Saved favourite", url});
         }
         showCatalog("FAVOURITES", "My List",
-            items.isEmpty() ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel to save it." : items.size() + " saved channels • Live programmes update automatically",
+            items.isEmpty() ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel, movie or show to save it." : items.size() + " saved titles • Live programmes, Movies & Shows",
             items.toArray(new String[0][]));
     }
 
@@ -6418,8 +7359,18 @@ public class MainActivity extends Activity {
                 String[] item = listItems.get(position);
                 String name = item[0];
                 String url = item[2];
-                boolean isPlaying = (!lastPlayedChannelUrl.isEmpty() && url.equals(lastPlayedChannelUrl))
-                    || name.equals(lastPlayedChannelName);
+                String[] meta = isFavouritesScreen ? resolveFavouriteMeta(name, url, prefs) : null;
+                String favType = meta != null ? meta[7] : "LIVE";
+                boolean isPlaying;
+                if ("SERIES".equals(favType)) {
+                    isPlaying = (!lastOpenedSeriesId.isEmpty() && url.equals(lastOpenedSeriesId))
+                        || (!lastOpenedSeriesName.isEmpty() && name.equals(lastOpenedSeriesName));
+                } else if ("MOVIE".equals(favType)) {
+                    isPlaying = !lastOpenedVodUrl.isEmpty() && url.equals(lastOpenedVodUrl);
+                } else {
+                    isPlaying = (!lastPlayedChannelUrl.isEmpty() && url.equals(lastPlayedChannelUrl))
+                        || name.equals(lastPlayedChannelName);
+                }
                 boolean isFav = favourites.contains(name);
                 String prefix = isPlaying ? "▶ " : "";
                 String suffix = isFav ? "  ★" : "";
@@ -6427,7 +7378,6 @@ public class MainActivity extends Activity {
                 holder.name.setTextColor(isPlaying ? RED : WHITE);
 
                 if (isFavouritesScreen) {
-                    String[] meta = resolveFavouriteMeta(name, url, prefs);
                     String logoUrl = meta[0];
                     String streamId = meta[1];
                     String fallbackNow = meta[3];
@@ -6437,7 +7387,8 @@ public class MainActivity extends Activity {
                     loadChannelLogo(holder.logo, name, logoUrl, 38);
                     holder.now.setTag(url);
 
-                    if (!streamId.isEmpty() && !xtServer.isEmpty() && !xtUser.isEmpty() && !xtPass.isEmpty()) {
+                    if ("LIVE".equals(favType) && !streamId.isEmpty()
+                            && !xtServer.isEmpty() && !xtUser.isEmpty() && !xtPass.isEmpty()) {
                         String cacheKey = xtServer.equals(providerServer) ? streamId : (xtServer + "|" + streamId);
                         String[] cached = epgCache.get(cacheKey);
                         if (cached != null) {
@@ -6511,7 +7462,17 @@ public class MainActivity extends Activity {
                 focusedCatalogPos[0] = position;
                 catalogLastIndex = position;
                 String[] item = listItems.get(position);
-                playDemo(item[0], item[2]);
+                String name = item[0];
+                String url = item[2];
+                String[] meta = isFavouritesScreen ? resolveFavouriteMeta(name, url, prefs) : null;
+                String favType = meta != null ? meta[7] : "LIVE";
+                if ("SERIES".equals(favType)) {
+                    loadSeriesEpisodes(name, url, "FAVOURITES");
+                } else if ("MOVIE".equals(favType)) {
+                    playMediaWithResumeCheck(name, url, 0L);
+                } else {
+                    playDemo(name, url);
+                }
             }
         });
 
@@ -6524,34 +7485,63 @@ public class MainActivity extends Activity {
             String logoUrl = meta != null ? meta[0] : (item.length > 3 ? item[3] : "");
             String streamId = meta != null ? meta[1] : "";
             String srcLabel = meta != null ? meta[2] : "";
+            String favType = meta != null ? meta[7] : "LIVE";
+            boolean isSeriesFav = "SERIES".equals(favType);
+            boolean isMovieFav = "MOVIE".equals(favType);
             boolean isFav = favourites.contains(name);
-            int verCount = findOtherChannelVersions(name, url).size();
+            int verCount = (isSeriesFav || isMovieFav) ? 0 : findOtherChannelVersions(name, url).size();
 
             ArrayList<String> optList = new ArrayList<>();
+            ArrayList<Runnable> optActions = new ArrayList<>();
             optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
-            optList.add("▶  Play " + name);
-            optList.add("⇄  Other Versions (" + verCount + ")");
-            if (!streamId.isEmpty()) optList.add("ⓘ  Programme & Catch-up Details");
+            optActions.add(() -> {
+                setChannelFavourite(name, url, logoUrl, streamId, srcLabel, !isFav);
+                if (isFav && isFavouritesScreen) listItems.remove(position);
+                if (isFavouritesScreen) {
+                    subView.setText(listItems.isEmpty()
+                        ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel, movie or show to save it."
+                        : listItems.size() + " saved titles • Live programmes, Movies & Shows");
+                }
+                adapter.notifyDataSetChanged();
+                Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+            });
 
-            ThemeDialogs.showMenu(MainActivity.this, "★", name, optList.toArray(new String[0]), -1, which -> {
-                if (which == 0) {
-                    setChannelFavourite(name, url, logoUrl, streamId, srcLabel, !isFav);
-                    if (isFav && isFavouritesScreen) listItems.remove(position);
-                    if (isFavouritesScreen) {
-                        subView.setText(listItems.isEmpty()
-                            ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel to save it to My List."
-                            : listItems.size() + " saved channels • Live programmes update automatically");
-                    }
+            if (isSeriesFav) {
+                optList.add("📺  Open Seasons & Episodes");
+                optActions.add(() -> {
+                    catalogLastIndex = position;
+                    loadSeriesEpisodes(name, url, "FAVOURITES");
+                });
+            } else if (isMovieFav) {
+                optList.add("▶  Watch Movie");
+                optActions.add(() -> {
+                    catalogLastIndex = position;
+                    playMediaWithResumeCheck(name, url, 0L);
+                });
+                PlaylistStore.VodProgress curProg = PlaylistStore.getVodProgress(prefs, url);
+                boolean isWatched = curProg != null && curProg.watched;
+                optList.add(isWatched ? "↺  Mark Unwatched" : "✓  Mark Watched");
+                optActions.add(() -> {
+                    PlaylistStore.markVodWatched(prefs, url, !isWatched, curProg != null ? curProg.durationMs : 60000L);
                     adapter.notifyDataSetChanged();
-                    Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
-                } else if (which == 1) {
+                    Toast.makeText(MainActivity.this, !isWatched ? "Marked watched" : "Marked unwatched", Toast.LENGTH_SHORT).show();
+                });
+            } else {
+                optList.add("▶  Play " + name);
+                optActions.add(() -> {
                     catalogLastIndex = position;
                     playDemo(name, url);
-                } else if (which == 2) {
-                    showChannelVersionsDialog(name, url);
-                } else if (!streamId.isEmpty() && which == 3) {
-                    loadProgrammeDetails(name, streamId);
+                });
+                optList.add("⇄  Other Versions (" + verCount + ")");
+                optActions.add(() -> showChannelVersionsDialog(name, url));
+                if (!streamId.isEmpty()) {
+                    optList.add("ⓘ  Programme & Catch-up Details");
+                    optActions.add(() -> loadProgrammeDetails(name, streamId));
                 }
+            }
+
+            ThemeDialogs.showMenu(MainActivity.this, "★", name, optList.toArray(new String[0]), -1, which -> {
+                if (which >= 0 && which < optActions.size()) optActions.get(which).run();
             }, "CLOSE");
         };
 
@@ -6579,9 +7569,50 @@ public class MainActivity extends Activity {
 
         int targetIdx = 0;
         boolean matched = false;
-        if (!lastPlayedChannelUrl.isEmpty()) {
+        if (!lastInteractedMediaKey.isEmpty()) {
+            for (int i = 0; i < listItems.size(); i++) {
+                String[] row = listItems.get(i);
+                String rowKeyLiveVod = row[2];
+                String rowKeySeries = row[2] + "|" + row[0];
+                if (("L:" + rowKeyLiveVod).equals(lastInteractedMediaKey)
+                        || ("V:" + rowKeyLiveVod).equals(lastInteractedMediaKey)
+                        || ("S:" + rowKeySeries).equals(lastInteractedMediaKey)) {
+                    targetIdx = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && !lastOpenedVodUrl.isEmpty()) {
+            for (int i = 0; i < listItems.size(); i++) {
+                if (listItems.get(i)[2].equals(lastOpenedVodUrl)) {
+                    targetIdx = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && !lastPlayedChannelUrl.isEmpty()) {
             for (int i = 0; i < listItems.size(); i++) {
                 if (listItems.get(i)[2].equals(lastPlayedChannelUrl)) {
+                    targetIdx = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && !lastOpenedSeriesId.isEmpty()) {
+            for (int i = 0; i < listItems.size(); i++) {
+                if (listItems.get(i)[2].equals(lastOpenedSeriesId)) {
+                    targetIdx = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && !lastOpenedSeriesName.isEmpty()) {
+            for (int i = 0; i < listItems.size(); i++) {
+                if (listItems.get(i)[0].equals(lastOpenedSeriesName)) {
                     targetIdx = i;
                     matched = true;
                     break;
@@ -6923,18 +7954,22 @@ public class MainActivity extends Activity {
         if (activePlayer != null) {
             ExoPlayer toRelease = activePlayer;
             try {
-                long dur = toRelease.getDuration();
+                long rawDur = toRelease.getDuration();
                 long pos = toRelease.getCurrentPosition();
-                if (!lastPlayedChannelUrl.isEmpty() && dur > 60000L && dur != C.TIME_UNSET
-                        && toRelease.isCurrentMediaItemSeekable()) {
+                long dur = Math.max(rawDur != C.TIME_UNSET && rawDur > 0L ? rawDur : 0L, currentVodExpectedDurMs);
+                if (currentPlaybackIsVod && !lastPlayedPlaybackUrl.isEmpty()
+                        && !(currentPlaybackCompleted && lastPlayedPlaybackUrl.equals(currentPlaybackCompletedUrl))
+                        && dur > 60000L && toRelease.isCurrentMediaItemSeekable()) {
                     PlaylistStore.saveVodProgress(
                         getSharedPreferences("canadian_iptv", MODE_PRIVATE),
-                        lastPlayedChannelUrl,
+                        lastPlayedPlaybackUrl,
                         pos,
                         dur,
                         pos >= (long) (dur * 0.92));
                 }
             } catch (Exception ignored) { }
+            currentPlaybackIsVod = false;
+            currentVodExpectedDurMs = 0L;
             activePlayer = null;
             toRelease.pause();
             toRelease.stop();
@@ -6951,9 +7986,12 @@ public class MainActivity extends Activity {
         playerOpen = false;
         releaseActivePlayer();
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        if (!"SEARCH".equals(targetSection) && !"SERIES_DETAIL".equals(targetSection)) {
+            clearSavedSearchState();
+        }
         if ("HOME".equals(targetSection)) showHome();
         else if ("GUIDE".equals(targetSection)) showTvGuide();
-        else if ("SEARCH".equals(targetSection)) showSearch();
+        else if ("SEARCH".equals(targetSection)) showSearch(savedSearchScope);
         else if ("SETTINGS".equals(targetSection)) showSettings();
         else if ("PROVIDER".equals(targetSection)) showProviderLogin();
         else if ("FREE TV".equals(targetSection)) showLiveTv();
@@ -6963,7 +8001,7 @@ public class MainActivity extends Activity {
         else if ("SERIES".equals(targetSection)) showSeries();
         else if ("SERIES_DETAIL".equals(targetSection)) {
             if (!lastOpenedSeriesId.isEmpty() && !lastOpenedSeriesName.isEmpty()) {
-                loadSeriesEpisodes(lastOpenedSeriesName, lastOpenedSeriesId);
+                loadSeriesEpisodes(lastOpenedSeriesName, lastOpenedSeriesId, lastOpenedSeriesBack);
             } else {
                 showSeries();
             }
@@ -6976,6 +8014,17 @@ public class MainActivity extends Activity {
             showTvGuide();
         } else {
             showHome();
+        }
+    }
+
+    private void exitSeriesDetailBack() {
+        String target = lastOpenedSeriesBack;
+        if ("SEARCH".equals(target)) {
+            showSearch(savedSearchScope);
+        } else if ("FAVOURITES".equals(target)) {
+            showFavourites();
+        } else {
+            showSeries();
         }
     }
 
@@ -7195,7 +8244,7 @@ public class MainActivity extends Activity {
     }
 
     private void showDecoderFormatDialog(ExoPlayer player, String title, String currentUrl,
-            int recoveryStage, boolean compatMode, Runnable onUpdated) {
+            int recoveryStage, boolean compatMode, boolean isVod, long expectedDurMs, Runnable onUpdated) {
         stopPlayerOverlayAutoHide();
         android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         boolean seekable = player.isCurrentMediaItemSeekable()
@@ -7208,21 +8257,21 @@ public class MainActivity extends Activity {
         labels.add(compatMode
             ? "⚡  Switch Stream to Hardware Decoder (SurfaceView)"
             : "🛡  Switch Stream to Compatibility Decoder (SW + TextureView)");
-        actions.add(() -> playDemoWithSeek(title, currentUrl, compatMode ? 1 : 2, resumePos));
+        actions.add(() -> playStreamInternal(title, currentUrl, compatMode ? 1 : 2, resumePos, isVod, expectedDurMs, true));
 
         String tsUrl = PlaylistStore.rewriteLiveOutputFormat(currentUrl, "ts");
         String m3u8Url = PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8");
-        if (!tsUrl.equals(m3u8Url)) {
+        if (!isVod && !tsUrl.equals(m3u8Url)) {
             boolean isHls = currentUrl.equals(m3u8Url);
             labels.add("📺  Live Format: MPEG-TS (.ts)" + (!isHls ? " [Active]" : ""));
             actions.add(() -> {
                 prefs.edit().putString("live_output_format", "ts").apply();
-                if (!currentUrl.equals(tsUrl)) playDemoWithSeek(title, tsUrl, recoveryStage, 0L);
+                if (!currentUrl.equals(tsUrl)) playStreamInternal(title, tsUrl, recoveryStage, 0L, false, 0L, false);
             });
             labels.add("📺  Live Format: HLS (.m3u8)" + (isHls ? " [Active]" : ""));
             actions.add(() -> {
                 prefs.edit().putString("live_output_format", "m3u8").apply();
-                if (!currentUrl.equals(m3u8Url)) playDemoWithSeek(title, m3u8Url, recoveryStage, 0L);
+                if (!currentUrl.equals(m3u8Url)) playStreamInternal(title, m3u8Url, recoveryStage, 0L, false, 0L, false);
             });
         }
 
@@ -7260,6 +8309,45 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void advanceOrCompletePlayback(String currentUrl, long curPos, long knownDurMs, boolean isVod, boolean userInitiated) {
+        if (!isVod) {
+            exitPlayerToChannels();
+            return;
+        }
+        android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        String targetUrl = currentUrl == null ? "" : currentUrl;
+        long saveDur = knownDurMs > 0L ? knownDurMs : 60000L;
+        if (!targetUrl.isEmpty()) {
+            if (!userInitiated) {
+                currentPlaybackCompleted = true;
+                currentPlaybackCompletedUrl = targetUrl;
+                PlaylistStore.markVodWatched(prefs, targetUrl, true, saveDur);
+            } else if (curPos > 0L && saveDur > 60000L) {
+                currentPlaybackCompleted = true;
+                currentPlaybackCompletedUrl = targetUrl;
+                PlaylistStore.saveVodProgress(prefs, targetUrl, curPos, saveDur, curPos >= (long) (saveDur * 0.92));
+            }
+        }
+        int nextIdx = currentSeriesEpisodeIndex + 1;
+        if (nextIdx >= 0 && nextIdx < currentSeriesEpisodes.size()) {
+            String[] nextEp = currentSeriesEpisodes.get(nextIdx);
+            currentSeriesEpisodeIndex = nextIdx;
+            long nextDurMs = 0L;
+            if (nextEp.length > 5 && nextEp[5] != null && !nextEp[5].isEmpty()) {
+                try { nextDurMs = Long.parseLong(nextEp[5]); } catch (Exception ignored) { }
+            }
+            String nextTitle = nextEp.length > 4 && !nextEp[4].isEmpty() ? nextEp[4]
+                : (nextEp.length > 0 ? nextEp[0] : lastPlayedPlaybackTitle);
+            Toast.makeText(this, "▶  Next Episode: " + nextTitle, Toast.LENGTH_SHORT).show();
+            playVodStreamWithSeek(nextTitle, nextEp[2], 0, 0L, nextDurMs, true);
+            return;
+        }
+        if (!currentSeriesEpisodes.isEmpty() && !userInitiated) {
+            Toast.makeText(this, "✓  Series playback completed", Toast.LENGTH_SHORT).show();
+        }
+        exitPlayerToChannels();
+    }
+
     private void playDemo(String title, String url) {
         playDemo(title, url, 0);
     }
@@ -7269,22 +8357,50 @@ public class MainActivity extends Activity {
     }
 
     private void playDemoWithSeek(String title, String url, int recoveryStage, long resumeSeekMs) {
+        playStreamInternal(title, url, recoveryStage, resumeSeekMs, false, 0L, false);
+    }
+
+    private void playVodStreamWithSeek(String title, String url, int recoveryStage, long resumeSeekMs,
+            long expectedDurMs, boolean keepSeriesQueue) {
+        playStreamInternal(title, url, recoveryStage, resumeSeekMs, true, expectedDurMs, keepSeriesQueue);
+    }
+
+    private void playStreamInternal(String title, String url, int recoveryStage, long resumeSeekMs,
+            final boolean isVod, final long expectedDurMs, boolean keepSeriesQueue) {
         android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         boolean defaultCompatPref = prefs.getBoolean("default_compat_decoder", false);
         final boolean compatMode = recoveryStage >= 2 || (recoveryStage == 0 && defaultCompatPref);
         final String modeName = compatMode ? "compat(texture+sw)"
             : (recoveryStage == 1 ? "retry(surface+hw)" : "normal(surface+hw)");
-        playbackLog("PLAY start channel=" + title + " mode=" + modeName
+        playbackLog("PLAY start title=" + title + " vod=" + isVod + " mode=" + modeName
             + " seekMs=" + resumeSeekMs + " oldPlayerPresent=" + (activePlayer != null));
         releaseActivePlayer();
-        lastPlayedChannelName = title == null ? "" : title;
-        lastPlayedChannelUrl = url == null ? "" : url;
-        final String currentUrl = lastPlayedChannelUrl;
-        prefs.edit()
-            .putString("last_played_name", lastPlayedChannelName)
-            .putString("last_played_url", currentUrl)
-            .apply();
-        if (recoveryStage == 0) recordRecentChannel(lastPlayedChannelName, currentUrl);
+        currentPlaybackIsVod = isVod;
+        currentVodExpectedDurMs = expectedDurMs;
+        currentPlaybackCompleted = false;
+        currentPlaybackCompletedUrl = "";
+        if (!keepSeriesQueue) {
+            currentSeriesEpisodes.clear();
+            currentSeriesEpisodeIndex = -1;
+        }
+        final String streamTitle = title == null ? "" : title;
+        final String currentUrl = url == null ? "" : url;
+        lastPlayedPlaybackTitle = streamTitle;
+        lastPlayedPlaybackUrl = currentUrl;
+        if (isVod) {
+            lastOpenedVodUrl = currentUrl;
+            if (!keepSeriesQueue) lastInteractedMediaKey = "V:" + currentUrl;
+            prefs.edit().putString("last_opened_vod_url", currentUrl).apply();
+        } else {
+            lastInteractedMediaKey = "L:" + currentUrl;
+            lastPlayedChannelName = streamTitle;
+            lastPlayedChannelUrl = currentUrl;
+            prefs.edit()
+                .putString("last_played_name", lastPlayedChannelName)
+                .putString("last_played_url", currentUrl)
+                .apply();
+            if (recoveryStage == 0) recordRecentChannel(lastPlayedChannelName, currentUrl);
+        }
 
         // Keep hardware acceleration as the normal path unless user opted into Compatibility,
         // and switch to TextureView + software-preferred video decoding on stall/compat mode.
@@ -7511,7 +8627,7 @@ public class MainActivity extends Activity {
         barRow.addView(versionsBtn, btnLp);
         versionsBtn.setOnClickListener(v -> {
             stopPlayerOverlayAutoHide();
-            showChannelVersionsDialog(lastPlayedChannelName, currentUrl);
+            showChannelVersionsDialog(streamTitle, currentUrl);
         });
 
         TextView playPauseBtn = overlayPill("⏸  Pause", navRest, navStroke, 0);
@@ -7572,13 +8688,14 @@ public class MainActivity extends Activity {
             boolean seekable = player.isCurrentMediaItemSeekable()
                 && player.getDuration() > 0L && player.getDuration() != C.TIME_UNSET;
             long pos = Math.max(0L, player.getCurrentPosition());
-            long dur = Math.max(0L, player.getDuration());
+            long dur = Math.max(player.getDuration() != C.TIME_UNSET ? Math.max(0L, player.getDuration()) : 0L,
+                isVod ? expectedDurMs : 0L);
             if (seekable && dur > 0L) {
-                nowPlayingLabel.setText("▶  " + lastPlayedChannelName
+                nowPlayingLabel.setText("▶  " + streamTitle
                     + "   [" + PlaylistStore.formatDurationMs(pos)
                     + " / " + PlaylistStore.formatDurationMs(dur) + "]");
             } else {
-                nowPlayingLabel.setText("▶  " + lastPlayedChannelName);
+                nowPlayingLabel.setText("▶  " + streamTitle);
             }
 
             boolean showClockDate = prefs.getBoolean("show_player_clock_date", true);
@@ -7596,7 +8713,7 @@ public class MainActivity extends Activity {
             rightMeta.append("BACK TO HIDE");
             infoRightLabel.setText(rightMeta.toString());
 
-            ArrayList<String[]> versions = findOtherChannelVersions(lastPlayedChannelName, currentUrl);
+            ArrayList<String[]> versions = isVod ? new ArrayList<>() : findOtherChannelVersions(streamTitle, currentUrl);
             if (versions.size() > 1) {
                 versionsBtn.setVisibility(View.VISIBLE);
                 versionsBtn.setText("⇄  Versions (" + versions.size() + ")");
@@ -7692,12 +8809,14 @@ public class MainActivity extends Activity {
             resetPlayerOverlayAutoHide();
         });
         nextEpBtn.setOnClickListener(v -> {
-            int nextIdx = currentSeriesEpisodeIndex + 1;
-            if (nextIdx >= 0 && nextIdx < currentSeriesEpisodes.size()) {
-                String[] nextEp = currentSeriesEpisodes.get(nextIdx);
-                currentSeriesEpisodeIndex = nextIdx;
-                playDemoWithSeek(nextEp[4], nextEp[2], 0, 0L);
-            }
+            long curPos = 0L;
+            long dur = expectedDurMs;
+            try {
+                curPos = Math.max(0L, player.getCurrentPosition());
+                long rawDur = player.getDuration();
+                if (rawDur != C.TIME_UNSET && rawDur > 0L) dur = Math.max(dur, rawDur);
+            } catch (Exception ignored) { }
+            advanceOrCompletePlayback(currentUrl, curPos, dur, isVod, true);
         });
         audioBtn.setOnClickListener(v -> showTrackSelectionDialog(player, C.TRACK_TYPE_AUDIO, rebuildOverlayControls));
         subsBtn.setOnClickListener(v -> showTrackSelectionDialog(player, C.TRACK_TYPE_TEXT, rebuildOverlayControls));
@@ -7729,7 +8848,7 @@ public class MainActivity extends Activity {
         });
         sleepBtn.setOnClickListener(v -> showSleepTimerDialog(rebuildOverlayControls));
         formatBtn.setOnClickListener(v ->
-            showDecoderFormatDialog(player, lastPlayedChannelName, currentUrl, recoveryStage, compatMode, rebuildOverlayControls));
+            showDecoderFormatDialog(player, streamTitle, currentUrl, recoveryStage, compatMode, isVod, expectedDurMs, rebuildOverlayControls));
 
         playerOverlay = overlay;
         playerOverlayRootFrame = frame;
@@ -7880,9 +8999,12 @@ public class MainActivity extends Activity {
 
                     tickCount[0]++;
                     if (state == Player.STATE_READY && isPlaying && tickCount[0] % 5 == 0
-                            && pos > 0L && player.isCurrentMediaItemSeekable()) {
-                        long dur = player.getDuration();
-                        if (dur > 60000L && dur != C.TIME_UNSET) {
+                            && isVod && pos > 0L
+                            && !(currentPlaybackCompleted && currentUrl.equals(currentPlaybackCompletedUrl))
+                            && player.isCurrentMediaItemSeekable()) {
+                        long rawDur = player.getDuration();
+                        long dur = Math.max(rawDur != C.TIME_UNSET && rawDur > 0L ? rawDur : 0L, expectedDurMs);
+                        if (dur > 60000L) {
                             PlaylistStore.saveVodProgress(
                                 prefs, currentUrl, pos, dur, pos >= (long) (dur * 0.92));
                         }
@@ -7940,7 +9062,7 @@ public class MainActivity extends Activity {
                                     : "Video stalled — switching to compatibility mode…",
                                 Toast.LENGTH_SHORT).show();
                             long curPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, pos) : 0L;
-                            playDemoWithSeek(lastPlayedChannelName, currentUrl, nextStage, curPos);
+                            playStreamInternal(streamTitle, currentUrl, nextStage, curPos, isVod, expectedDurMs, true);
                             return;
                         } else {
                             long curPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, pos) : 0L;
@@ -7949,12 +9071,12 @@ public class MainActivity extends Activity {
                                 ? "The video stopped rendering frames while audio kept playing."
                                 : "Playback stopped rendering video frames.";
                             Dialog stallDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Video playback stalled",
-                                "Channel: " + lastPlayedChannelName + "\n\n" + stallDetail
+                                (isVod ? "Title: " : "Channel: ") + streamTitle + "\n\n" + stallDetail
                                     + " Canadian IPTV tried reconnecting and compatibility mode (TextureView + software video decoding), but the picture did not return.",
-                                "RETRY", () -> playDemoWithSeek(lastPlayedChannelName, currentUrl, 1, curPos),
+                                "RETRY", () -> playStreamInternal(streamTitle, currentUrl, 1, curPos, isVod, expectedDurMs, true),
                                 compatMode ? null : "COMPAT MODE",
-                                compatMode ? null : () -> playDemoWithSeek(lastPlayedChannelName, currentUrl, 2, curPos),
-                                "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
+                                compatMode ? null : () -> playStreamInternal(streamTitle, currentUrl, 2, curPos, isVod, expectedDurMs, true),
+                                isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
                             stallDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
                             return;
                         }
@@ -7976,12 +9098,14 @@ public class MainActivity extends Activity {
                     if (overlay.getVisibility() == View.VISIBLE) rebuildOverlayControls.run();
                     if (statsHud.getVisibility() == View.VISIBLE) updateStatsHud.run();
                 } else if (state == Player.STATE_ENDED) {
-                    if (player.isCurrentMediaItemSeekable()) {
-                        long dur = player.getDuration();
-                        if (dur > 60000L && dur != C.TIME_UNSET) {
-                            PlaylistStore.saveVodProgress(prefs, currentUrl, dur, dur, true);
-                        }
-                    }
+                    if (activePlayer != player || currentPlaybackCompleted) return;
+                    long curPos = Math.max(0L, player.getCurrentPosition());
+                    long rawDur = player.getDuration();
+                    long dur = Math.max(rawDur != C.TIME_UNSET ? rawDur : 0L, Math.max(curPos, expectedDurMs));
+                    frame.post(() -> {
+                        if (activePlayer != player || !playerOpen || currentPlaybackCompleted) return;
+                        advanceOrCompletePlayback(currentUrl, curPos, dur, isVod, false);
+                    });
                 }
             }
 
@@ -8020,16 +9144,16 @@ public class MainActivity extends Activity {
 
                 String detail = error.getMessage();
                 if (detail == null || detail.trim().isEmpty()) detail = "No additional decoder or network details were provided.";
-                String message = "Channel: " + lastPlayedChannelName
+                String message = (isVod ? "Title: " : "Channel: ") + streamTitle
                     + "\nError: " + error.getErrorCodeName()
                     + "\nMode: " + modeName
                     + "\n\n" + detail
                     + "\n\nThis can happen when a stream is damaged, offline, geo-restricted, or uses a video profile the TV cannot decode.";
                 Dialog errDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Playback issue", message,
-                    "RETRY", () -> playDemoWithSeek(lastPlayedChannelName, currentUrl, 1, errPos),
+                    "RETRY", () -> playStreamInternal(streamTitle, currentUrl, 1, errPos, isVod, expectedDurMs, true),
                     compatMode ? null : "COMPAT MODE",
-                    compatMode ? null : () -> playDemoWithSeek(lastPlayedChannelName, currentUrl, 2, errPos),
-                    "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
+                    compatMode ? null : () -> playStreamInternal(streamTitle, currentUrl, 2, errPos, isVod, expectedDurMs, true),
+                    isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
                 errDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
             }
         });
@@ -8100,6 +9224,10 @@ public class MainActivity extends Activity {
                 return;
             }
             exitPlayerToChannels();
+            return;
+        }
+        if ("SERIES_DETAIL".equals(activeBrowseSection)) {
+            exitSeriesDetailBack();
             return;
         }
         if (activeRoot != null && navigationRail != null) {

@@ -193,6 +193,22 @@ final class ThemeDialogs {
             String positiveLabel, Runnable onPositive,
             String neutralLabel, Runnable onNeutral,
             String negativeLabel, Runnable onNegative) {
+        return showMessageInternal(ctx, icon, title, message, positiveLabel, onPositive,
+            neutralLabel, onNeutral, negativeLabel, onNegative, false);
+    }
+
+    static Dialog showResumePrompt(Context ctx, String title, String message,
+            String resumeLabel, Runnable onResume,
+            String restartLabel, Runnable onRestart) {
+        return showMessageInternal(ctx, "▶", title, message, resumeLabel, onResume,
+            restartLabel, onRestart, "CANCEL", null, true);
+    }
+
+    private static Dialog showMessageInternal(Context ctx, String icon, String title, String message,
+            String positiveLabel, Runnable onPositive,
+            String neutralLabel, Runnable onNeutral,
+            String negativeLabel, Runnable onNegative,
+            boolean focusPositiveFirst) {
         Dialog dialog = createBaseDialog(ctx, true);
         LinearLayout card = createCard(ctx);
         addHeader(ctx, card, icon, title, "CANADIAN IPTV");
@@ -226,6 +242,7 @@ final class ThemeDialogs {
         body.addView(actions, actLp);
 
         View firstFocus = null;
+        TextView posBtn = null;
         if (negativeLabel != null) {
             TextView negBtn = pill(ctx, negativeLabel, PANEL_LIGHT, DIVIDER);
             negBtn.setMinWidth(dp(ctx, 96));
@@ -251,14 +268,14 @@ final class ThemeDialogs {
             if (firstFocus == null) firstFocus = neuBtn;
         }
         if (positiveLabel != null) {
-            TextView posBtn = pill(ctx, positiveLabel, RED_DARK, RED);
+            posBtn = pill(ctx, positiveLabel, RED_DARK, RED);
             posBtn.setMinWidth(dp(ctx, 96));
             posBtn.setOnClickListener(v -> {
                 dialog.dismiss();
                 if (onPositive != null) onPositive.run();
             });
             actions.addView(posBtn, new LinearLayout.LayoutParams(-2, -2));
-            if (firstFocus == null) firstFocus = posBtn;
+            if (focusPositiveFirst || firstFocus == null) firstFocus = posBtn;
         }
 
         dialog.setContentView(card);
