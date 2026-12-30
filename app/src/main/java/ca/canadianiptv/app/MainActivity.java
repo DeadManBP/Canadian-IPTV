@@ -167,6 +167,7 @@ public class MainActivity extends Activity {
     private final String LIVE_TEST = "https://demo.unified-streaming.com/k8s/live/stable/live.isml/.m3u8";
     private final String CANADA_PLAYLIST = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8";
     private static final String IPTV_ORG_CATEGORY_URL = "https://iptv-org.github.io/iptv/index.category.m3u";
+    private static final String IPTV_ORG_LANGUAGE_URL = "https://iptv-org.github.io/iptv/index.language.m3u";
     private static final String FREE_TV_CANADA_MD_URL = "https://raw.githubusercontent.com/Free-TV/IPTV/master/lists/canada.md";
     private static final String[][] FREE_SOURCES = {
         {"freetv_ca", "🇨🇦 Canada (Free-TV & Public)", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "canada"},
@@ -216,6 +217,9 @@ public class MainActivity extends Activity {
     private boolean navigationRailHidden = false;
     private String providerSelectedCategory = "";
     private String freeSelectedCategory = "";
+    private String freeSelectedLanguage = "";
+    private String freeSubmenuParent = "";
+    private Runnable freeSubmenuBackHandler = null;
     private String activeBrowseSection = "HOME";
     private int providerCurrentPage = 0;
     private String lastPlayedChannelName = "";
@@ -381,6 +385,8 @@ public class MainActivity extends Activity {
         syncActiveCredentialsFromPlaylists(saved, !saved.contains(PlaylistStore.PREF_PLAYLISTS_ENC) && !playlists.isEmpty());
         providerSelectedCategory = saved.getString("provider_selected_category", "");
         freeSelectedCategory = saved.getString("free_selected_category", "");
+        freeSelectedLanguage = saved.getString("free_selected_language", "");
+        freeSubmenuParent = saved.getString("free_submenu_parent", "");
         lastPlayedChannelName = saved.getString("last_played_name", "");
         lastPlayedChannelUrl = saved.getString("last_played_url", "");
         lastOpenedVodUrl = saved.getString("last_opened_vod_url", "");
@@ -4496,19 +4502,25 @@ public class MainActivity extends Activity {
         final java.util.HashMap<String, Integer> catCounts;
         final int reachedSources;
         final boolean includeFast;
+        final java.util.HashMap<String, Set<String>> channelLanguages;
+        final java.util.HashMap<String, LinkedHashMap<String, Integer>> catLangCounts;
 
         FreeTvCatalogData(ArrayList<String[]> channels,
                 java.util.HashMap<String, Set<String>> catMembership,
                 LinkedHashMap<String, String> categories,
                 java.util.HashMap<String, Integer> catCounts,
                 int reachedSources,
-                boolean includeFast) {
+                boolean includeFast,
+                java.util.HashMap<String, Set<String>> channelLanguages,
+                java.util.HashMap<String, LinkedHashMap<String, Integer>> catLangCounts) {
             this.channels = channels;
             this.catMembership = catMembership;
             this.categories = categories;
             this.catCounts = catCounts;
             this.reachedSources = reachedSources;
             this.includeFast = includeFast;
+            this.channelLanguages = channelLanguages;
+            this.catLangCounts = catLangCounts;
         }
     }
 
@@ -4585,6 +4597,7 @@ public class MainActivity extends Activity {
             String name = null;
             String group = "";
             String logo = "";
+            String lang = "";
             while ((line = reader.readLine()) != null) {
                 line = line.trim();
                 if (line.startsWith("#EXTINF")) {
@@ -4593,24 +4606,28 @@ public class MainActivity extends Activity {
                     if (name.isEmpty()) name = "Unnamed channel";
                     group = m3uAttribute(line, "group-title");
                     logo = m3uAttribute(line, "tvg-logo");
+                    lang = m3uAttribute(line, "tvg-language");
                 } else if (!line.isEmpty() && !line.startsWith("#") && name != null) {
                     String gClean = group.trim();
                     if (!requiredGroup.isEmpty() && !requiredGroup.equalsIgnoreCase(gClean)) {
                         name = null;
                         group = "";
                         logo = "";
+                        lang = "";
                         continue;
                     }
                     if (hideAdult && PlaylistStore.isAdultGroup(gClean)) {
                         name = null;
                         group = "";
                         logo = "";
+                        lang = "";
                         continue;
                     }
                     if (dynamicGroups && ("XXX".equalsIgnoreCase(gClean) || "Woman".equalsIgnoreCase(gClean))) {
                         name = null;
                         group = "";
                         logo = "";
+                        lang = "";
                         continue;
                     }
                     String targetCatId = srcId;
@@ -4625,11 +4642,16 @@ public class MainActivity extends Activity {
                         }
                         displaySource = catDisplay + " (iptv-org)";
                     }
-                    // [0]=name, [1]=sourceLabel, [2]=streamUrl, [3]=logo, [4]=catId, [5]=catDisplay
-                    parsed.add(new String[]{name, displaySource, line, logo, targetCatId, catDisplay});
+                    String langHint = lang.trim();
+                    if (langHint.isEmpty() && "iptvorg_eng".equals(srcId)) {
+                        langHint = "English";
+                    }
+                    // [0]=name, [1]=sourceLabel, [2]=streamUrl, [3]=logo, [4]=catId, [5]=catDisplay, [6]=langHint
+                    parsed.add(new String[]{name, displaySource, line, logo, targetCatId, catDisplay, langHint});
                     name = null;
                     group = "";
                     logo = "";
+                    lang = "";
                 }
             }
         }
@@ -4672,7 +4694,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 String dispSrc = subGroup.isEmpty() ? srcName : (srcName + " • " + subGroup);
-                parsed.add(new String[]{chName, dispSrc, streamUrl, logo, srcId, subGroup});
+                parsed.add(new String[]{chName, dispSrc, streamUrl, logo, srcId, subGroup, subGroup});
             }
         }
         return parsed;
@@ -4752,6 +4774,39 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private java.util.HashMap<String, Set<String>> parseFreeLanguageIndex(String langUrl, boolean forceRefresh) throws Exception {
+        java.util.HashMap<String, Set<String>> out = new java.util.HashMap<>();
+        try (BufferedReader reader = openFreeM3uReader(langUrl, forceRefresh)) {
+            String line;
+            String group = "";
+            boolean sawExtinf = false;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("#EXTINF")) {
+                    group = m3uAttribute(line, "group-title");
+                    sawExtinf = true;
+                } else if (!line.isEmpty() && !line.startsWith("#") && sawExtinf) {
+                    if (!group.isEmpty()) {
+                        Set<String> set = out.get(line);
+                        if (set == null) {
+                            set = new LinkedHashSet<>();
+                            out.put(line, set);
+                        }
+                        for (String part : group.split(";")) {
+                            String clean = part.trim();
+                            if (!clean.isEmpty() && !"Undefined".equalsIgnoreCase(clean)) {
+                                set.add(clean);
+                            }
+                        }
+                    }
+                    group = "";
+                    sawExtinf = false;
+                }
+            }
+        }
+        return out;
+    }
+
     private synchronized FreeTvCatalogData loadFreeTvCatalog(boolean forceRefresh) {
         final boolean includeFast = includeFastFreeSources();
         if (!forceRefresh && freeTvCatalogCache != null && freeTvCatalogCache.includeFast == includeFast) {
@@ -4763,6 +4818,9 @@ public class MainActivity extends Activity {
         ExecutorService pool = Executors.newFixedThreadPool(4);
         ArrayList<java.util.concurrent.Future<ArrayList<String[]>>> futures = new ArrayList<>();
         try {
+            java.util.concurrent.Future<java.util.HashMap<String, Set<String>>> langFuture =
+                pool.submit(() -> parseFreeLanguageIndex(IPTV_ORG_LANGUAGE_URL, forceRefresh));
+
             futures.add(pool.submit(() -> parseFreeTvMarkdownSource(
                 FREE_SOURCES[0][0], FREE_SOURCES[0][1], FREE_TV_CANADA_MD_URL, forceRefresh)));
             futures.add(pool.submit(() -> parseFreeM3uSource(
@@ -4784,6 +4842,7 @@ public class MainActivity extends Activity {
             ArrayList<String[]> mergedChannels = new ArrayList<>();
             LinkedHashMap<String, String[]> byUrl = new LinkedHashMap<>();
             java.util.HashMap<String, Set<String>> membership = new java.util.HashMap<>();
+            java.util.HashMap<String, Set<String>> channelLanguages = new java.util.HashMap<>();
             LinkedHashMap<String, String> discoveredDynamicCats = new LinkedHashMap<>();
             int reached = 0;
 
@@ -4798,6 +4857,7 @@ public class MainActivity extends Activity {
                         String logo = row[3];
                         String catId = row[4];
                         String catTitle = row[5];
+                        String langHint = row.length > 6 ? row[6] : "";
 
                         String[] fastInfo = classifyFastFreeStream(streamUrl, chName, catId);
                         if (fastInfo != null) {
@@ -4835,8 +4895,28 @@ public class MainActivity extends Activity {
                                 if (fastInfo != null) set.add(fastInfo[0]);
                             }
                         }
+                        if (!langHint.isEmpty()) {
+                            Set<String> lSet = channelLanguages.computeIfAbsent(streamUrl, k -> new LinkedHashSet<>());
+                            for (String part : langHint.split(";")) {
+                                String clean = part.trim();
+                                if (!clean.isEmpty() && !"Undefined".equalsIgnoreCase(clean)) {
+                                    lSet.add(clean);
+                                }
+                            }
+                        }
                     }
                 } catch (Exception ignored) { }
+            }
+
+            java.util.HashMap<String, Set<String>> langIndex = new java.util.HashMap<>();
+            try {
+                langIndex = langFuture.get();
+            } catch (Exception ignored) { }
+            for (String[] ch : mergedChannels) {
+                Set<String> idxLangs = langIndex.get(ch[2]);
+                if (idxLangs != null && !idxLangs.isEmpty()) {
+                    channelLanguages.computeIfAbsent(ch[2], k -> new LinkedHashSet<>()).addAll(idxLangs);
+                }
             }
 
             java.util.HashMap<String, Integer> catCounts = new java.util.HashMap<>();
@@ -4844,6 +4924,38 @@ public class MainActivity extends Activity {
                 for (String cid : m) {
                     catCounts.put(cid, catCounts.getOrDefault(cid, 0) + 1);
                 }
+            }
+
+            java.util.HashMap<String, java.util.HashMap<String, Integer>> rawCatLangs = new java.util.HashMap<>();
+            for (String[] ch : mergedChannels) {
+                Set<String> cids = membership.get(ch[2]);
+                if (cids == null) continue;
+                Set<String> chLangs = channelLanguages.get(ch[2]);
+                java.util.Collection<String> effectiveLangs = (chLangs == null || chLangs.isEmpty())
+                    ? java.util.Collections.singleton("Other / Unspecified")
+                    : chLangs;
+                for (String cid : cids) {
+                    java.util.HashMap<String, Integer> lc = rawCatLangs.computeIfAbsent(cid, k -> new java.util.HashMap<>());
+                    for (String lName : effectiveLangs) {
+                        lc.put(lName, lc.getOrDefault(lName, 0) + 1);
+                    }
+                }
+            }
+            java.util.HashMap<String, LinkedHashMap<String, Integer>> catLangCounts = new java.util.HashMap<>();
+            for (java.util.Map.Entry<String, java.util.HashMap<String, Integer>> entry : rawCatLangs.entrySet()) {
+                ArrayList<java.util.Map.Entry<String, Integer>> list = new ArrayList<>(entry.getValue().entrySet());
+                list.sort((a, b) -> {
+                    boolean aOther = "Other / Unspecified".equals(a.getKey());
+                    boolean bOther = "Other / Unspecified".equals(b.getKey());
+                    if (aOther != bOther) return aOther ? 1 : -1;
+                    int cntCmp = Integer.compare(b.getValue(), a.getValue());
+                    return cntCmp != 0 ? cntCmp : a.getKey().compareToIgnoreCase(b.getKey());
+                });
+                LinkedHashMap<String, Integer> sortedMap = new LinkedHashMap<>();
+                for (java.util.Map.Entry<String, Integer> le : list) {
+                    sortedMap.put(le.getKey(), le.getValue());
+                }
+                catLangCounts.put(entry.getKey(), sortedMap);
             }
 
             LinkedHashMap<String, String> orderedCategories = new LinkedHashMap<>();
@@ -4888,7 +5000,7 @@ public class MainActivity extends Activity {
 
             mergedChannels.sort((a, b) -> compareForSort(a[0], b[0]));
             FreeTvCatalogData data = new FreeTvCatalogData(
-                mergedChannels, membership, orderedCategories, catCounts, reached, includeFast);
+                mergedChannels, membership, orderedCategories, catCounts, reached, includeFast, channelLanguages, catLangCounts);
             freeTvCatalogCache = data;
             return data;
         } finally {
@@ -4903,6 +5015,7 @@ public class MainActivity extends Activity {
     private void showLiveTv(boolean forceRefresh) {
         lastOpenedFreeTv = true;
         activeBrowseSection = "FREE TV";
+        freeSubmenuBackHandler = null;
         LinearLayout root = createRoot("FREE TV");
 
         // Column 2: Free Sources & iptv-org Categories Sidebar
@@ -5186,26 +5299,77 @@ public class MainActivity extends Activity {
                 }
 
                 final String FAV_CAT = "__FAVOURITES__";
+                final String BACK_CAT = "__BACK_COUNTRIES__";
+                final String LANG_ALL_CAT = "__LANG_ALL__";
+                final String LANG_PREFIX = "__LANG__:";
                 final boolean[] hideInactive = {true};
                 final boolean[] sortedDescending = {isSortDescending()};
                 final ArrayList<String[]> categoryEntries = new ArrayList<>();
-                categoryEntries.add(new String[]{FAV_CAT, "★  Favourites", String.valueOf(favFreeCount)});
-                categoryEntries.add(new String[]{"", "All Free Channels", String.valueOf(allChannels.size())});
-                for (java.util.Map.Entry<String, String> ce : data.categories.entrySet()) {
-                    int cnt = data.catCounts.getOrDefault(ce.getKey(), 0);
-                    categoryEntries.add(new String[]{ce.getKey(), ce.getValue(), String.valueOf(cnt)});
-                }
+                final Runnable[] exitSubmenuRef = {null};
+                final java.util.function.Predicate<String> isDrillableCountryCat = cid -> {
+                    if (cid == null || cid.isEmpty() || FAV_CAT.equals(cid)) return false;
+                    if ("iptvorg_eng".equals(cid) || cid.startsWith("iptvorg_cat_")) return false;
+                    LinkedHashMap<String, Integer> lm = data.catLangCounts.get(cid);
+                    return lm != null && lm.size() > 1;
+                };
 
                 String resolvedCat = freeSelectedCategory;
-                boolean catExists = false;
-                for (String[] ce : categoryEntries) {
-                    if (ce[0].equals(resolvedCat)) {
-                        catExists = true;
-                        break;
+                boolean catExists = FAV_CAT.equals(resolvedCat) || resolvedCat.isEmpty() || data.categories.containsKey(resolvedCat);
+                if (!catExists) resolvedCat = "iptvorg_ca";
+                String resolvedSubParent = freeSubmenuParent;
+                String resolvedLang = freeSelectedLanguage;
+                if (resolvedSubParent.isEmpty()
+                        || !resolvedSubParent.equals(resolvedCat)
+                        || !isDrillableCountryCat.test(resolvedSubParent)) {
+                    resolvedSubParent = "";
+                    resolvedLang = "";
+                } else if (!resolvedLang.isEmpty()) {
+                    LinkedHashMap<String, Integer> lm = data.catLangCounts.get(resolvedSubParent);
+                    if (lm == null || !lm.containsKey(resolvedLang)) {
+                        resolvedLang = "";
                     }
                 }
-                if (!catExists) resolvedCat = "iptvorg_ca";
                 final String[] selectedCategory = {resolvedCat};
+                final String[] selectedLanguage = {resolvedLang};
+                final String[] submenuParent = {resolvedSubParent};
+                final int[] favCountHolder = {favFreeCount};
+
+                final Runnable rebuildCategoryEntries = () -> {
+                    categoryEntries.clear();
+                    if (submenuParent[0].isEmpty()) {
+                        catHeading.setText("FREE TV / COUNTRIES");
+                        freeSubmenuBackHandler = null;
+                        categoryEntries.add(new String[]{FAV_CAT, "★  Favourites", String.valueOf(favCountHolder[0]), "0"});
+                        categoryEntries.add(new String[]{"", "All Free Channels", String.valueOf(allChannels.size()), "0"});
+                        for (java.util.Map.Entry<String, String> ce : data.categories.entrySet()) {
+                            int cnt = data.catCounts.getOrDefault(ce.getKey(), 0);
+                            boolean drill = isDrillableCountryCat.test(ce.getKey());
+                            String badge = (drill ? "›  " : "") + cnt;
+                            categoryEntries.add(new String[]{ce.getKey(), ce.getValue(), badge, drill ? "1" : "0"});
+                        }
+                    } else {
+                        String pLabel = data.categories.getOrDefault(submenuParent[0], "Country");
+                        catHeading.setText(pLabel.toUpperCase(Locale.ROOT));
+                        freeSubmenuBackHandler = () -> {
+                            if (exitSubmenuRef[0] != null) exitSubmenuRef[0].run();
+                        };
+                        categoryEntries.add(new String[]{BACK_CAT, "←  Back to Countries", "", "BACK"});
+                        int totalForParent = data.catCounts.getOrDefault(submenuParent[0], 0);
+                        categoryEntries.add(new String[]{LANG_ALL_CAT, "All Languages", String.valueOf(totalForParent), "LANG"});
+                        LinkedHashMap<String, Integer> lm = data.catLangCounts.get(submenuParent[0]);
+                        if (lm != null) {
+                            for (java.util.Map.Entry<String, Integer> le : lm.entrySet()) {
+                                categoryEntries.add(new String[]{
+                                    LANG_PREFIX + le.getKey(),
+                                    le.getKey(),
+                                    String.valueOf(le.getValue()),
+                                    "LANG"
+                                });
+                            }
+                        }
+                    }
+                };
+                rebuildCategoryEntries.run();
 
                 final ArrayList<String[]> filtered = new ArrayList<>();
                 final int[] focusedPos = {0};
@@ -5237,11 +5401,21 @@ public class MainActivity extends Activity {
                             holder = (CategoryRowHolder) convertView.getTag();
                         }
                         String[] entry = categoryEntries.get(position);
-                        boolean active = entry[0].equals(selectedCategory[0]);
+                        boolean isBackRow = BACK_CAT.equals(entry[0]);
+                        boolean active;
+                        if (isBackRow) {
+                            active = false;
+                        } else if (!submenuParent[0].isEmpty()) {
+                            active = LANG_ALL_CAT.equals(entry[0])
+                                ? selectedLanguage[0].isEmpty()
+                                : (LANG_PREFIX + selectedLanguage[0]).equals(entry[0]);
+                        } else {
+                            active = entry[0].equals(selectedCategory[0]);
+                        }
                         convertView.setBackgroundColor(active ? RED_DARK : Color.TRANSPARENT);
                         holder.title.setText(entry[1]);
-                        holder.title.setTextColor(active ? WHITE : MUTED);
-                        holder.title.setTypeface(Typeface.DEFAULT, active ? Typeface.BOLD : Typeface.NORMAL);
+                        holder.title.setTextColor(active || isBackRow ? WHITE : MUTED);
+                        holder.title.setTypeface(Typeface.DEFAULT, active || isBackRow ? Typeface.BOLD : Typeface.NORMAL);
                         holder.count.setText(entry.length > 2 ? entry[2] : "");
                         holder.count.setTextColor(active ? WHITE : MUTED);
                         return convertView;
@@ -5378,6 +5552,14 @@ public class MainActivity extends Activity {
                         } else {
                             Set<String> cids = catMembership.get(channel[2]);
                             matchesCat = (cids != null && cids.contains(selectedCategory[0])) || selectedCategory[0].equals(channel[4]);
+                            if (matchesCat && !selectedLanguage[0].isEmpty()) {
+                                Set<String> langs = data.channelLanguages.get(channel[2]);
+                                if (langs == null || langs.isEmpty()) {
+                                    matchesCat = "Other / Unspecified".equals(selectedLanguage[0]);
+                                } else {
+                                    matchesCat = langs.contains(selectedLanguage[0]);
+                                }
+                            }
                         }
                         if (!matchesCat) continue;
 
@@ -5392,6 +5574,7 @@ public class MainActivity extends Activity {
                         }
                         filtered.add(channel);
                     }
+                    favCountHolder[0] = fvCount;
                     if (!categoryEntries.isEmpty() && FAV_CAT.equals(categoryEntries.get(0)[0])) {
                         categoryEntries.get(0)[2] = String.valueOf(fvCount);
                     }
@@ -5400,6 +5583,7 @@ public class MainActivity extends Activity {
                     statusText.setText(filtered.size() + " shown • " + activeInCategory + " live • "
                         + inactiveInCategory + (hideInactive[0] ? " offline hidden" : " offline")
                         + (uncheckedInCategory > 0 ? " • " + allChannels.size() + " total" : "")
+                        + (!selectedLanguage[0].isEmpty() ? " • " + selectedLanguage[0] : "")
                         + " • " + (includeFastFreeSources() ? "Open + FAST" : "Public/FTA Only"));
 
                     int targetIndex = 0;
@@ -5503,16 +5687,90 @@ public class MainActivity extends Activity {
                     }
                 };
 
+                exitSubmenuRef[0] = () -> {
+                    String prevParent = submenuParent[0];
+                    submenuParent[0] = "";
+                    freeSubmenuParent = "";
+                    selectedLanguage[0] = "";
+                    freeSelectedLanguage = "";
+                    getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                        .putString("free_selected_category", selectedCategory[0])
+                        .putString("free_selected_language", "")
+                        .putString("free_submenu_parent", "")
+                        .apply();
+                    rebuildCategoryEntries.run();
+                    categoryAdapter.notifyDataSetChanged();
+                    int restoreIdx = 0;
+                    for (int i = 0; i < categoryEntries.size(); i++) {
+                        if (categoryEntries.get(i)[0].equals(prevParent) || categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                            restoreIdx = i;
+                            break;
+                        }
+                    }
+                    final int targetCatIdx = restoreIdx;
+                    categoryList.post(() -> {
+                        if (isFinishing() || categoryPane.getParent() == null) return;
+                        categoryList.setSelectionFromTop(targetCatIdx, dp(140));
+                        categoryList.requestFocus();
+                    });
+                    focusedPos[0] = 0;
+                    applyFilter.accept(false, false);
+                    runHealthMonitorForCategory.run();
+                };
+
+                final java.util.function.Consumer<String> enterSubmenu = catId -> {
+                    submenuParent[0] = catId;
+                    freeSubmenuParent = catId;
+                    selectedCategory[0] = catId;
+                    freeSelectedCategory = catId;
+                    selectedLanguage[0] = "";
+                    freeSelectedLanguage = "";
+                    getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                        .putString("free_selected_category", catId)
+                        .putString("free_selected_language", "")
+                        .putString("free_submenu_parent", catId)
+                        .apply();
+                    rebuildCategoryEntries.run();
+                    categoryAdapter.notifyDataSetChanged();
+                    final int focusRow = Math.min(1, Math.max(0, categoryEntries.size() - 1));
+                    categoryList.post(() -> {
+                        if (isFinishing() || categoryPane.getParent() == null) return;
+                        categoryList.setSelectionFromTop(focusRow, dp(140));
+                        categoryList.requestFocus();
+                    });
+                    focusedPos[0] = 0;
+                    applyFilter.accept(false, false);
+                    runHealthMonitorForCategory.run();
+                };
+
                 categoryList.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                     @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                         if (!categoryList.hasFocus()) return;
                         if (position < 0 || position >= categoryEntries.size()) return;
-                        String catId = categoryEntries.get(position)[0];
-                        if (catId.equals(selectedCategory[0])) return;
-                        selectedCategory[0] = catId;
-                        freeSelectedCategory = catId;
+                        String rowId = categoryEntries.get(position)[0];
+                        if (!submenuParent[0].isEmpty()) {
+                            if (BACK_CAT.equals(rowId)) return;
+                            String newLang = LANG_ALL_CAT.equals(rowId) ? "" : rowId.substring(LANG_PREFIX.length());
+                            if (newLang.equals(selectedLanguage[0])) return;
+                            selectedLanguage[0] = newLang;
+                            freeSelectedLanguage = newLang;
+                            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                                .putString("free_selected_language", newLang).apply();
+                            focusedPos[0] = 0;
+                            applyFilter.accept(false, false);
+                            runHealthMonitorForCategory.run();
+                            return;
+                        }
+                        if (rowId.equals(selectedCategory[0]) && selectedLanguage[0].isEmpty()) return;
+                        selectedCategory[0] = rowId;
+                        freeSelectedCategory = rowId;
+                        selectedLanguage[0] = "";
+                        freeSelectedLanguage = "";
                         getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                            .putString("free_selected_category", catId).apply();
+                            .putString("free_selected_category", rowId)
+                            .putString("free_selected_language", "")
+                            .putString("free_submenu_parent", "")
+                            .apply();
                         focusedPos[0] = 0;
                         applyFilter.accept(false, false);
                         runHealthMonitorForCategory.run();
@@ -5521,11 +5779,39 @@ public class MainActivity extends Activity {
                 });
 
                 categoryList.setOnItemClickListener((parent, view, position, id) -> {
-                    String catId = categoryEntries.get(position)[0];
-                    selectedCategory[0] = catId;
-                    freeSelectedCategory = catId;
+                    if (position < 0 || position >= categoryEntries.size()) return;
+                    String[] entry = categoryEntries.get(position);
+                    String rowId = entry[0];
+                    if (!submenuParent[0].isEmpty()) {
+                        if (BACK_CAT.equals(rowId)) {
+                            exitSubmenuRef[0].run();
+                            return;
+                        }
+                        String newLang = LANG_ALL_CAT.equals(rowId) ? "" : rowId.substring(LANG_PREFIX.length());
+                        selectedLanguage[0] = newLang;
+                        freeSelectedLanguage = newLang;
+                        getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
+                            .putString("free_selected_language", newLang).apply();
+                        focusedPos[0] = 0;
+                        applyFilter.accept(false, true);
+                        runHealthMonitorForCategory.run();
+                        return;
+                    }
+                    if (entry.length > 3 && "1".equals(entry[3])) {
+                        enterSubmenu.accept(rowId);
+                        return;
+                    }
+                    selectedCategory[0] = rowId;
+                    freeSelectedCategory = rowId;
+                    selectedLanguage[0] = "";
+                    freeSelectedLanguage = "";
+                    submenuParent[0] = "";
+                    freeSubmenuParent = "";
                     getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                        .putString("free_selected_category", catId).apply();
+                        .putString("free_selected_category", rowId)
+                        .putString("free_selected_language", "")
+                        .putString("free_submenu_parent", "")
+                        .apply();
                     focusedPos[0] = 0;
                     applyFilter.accept(false, true);
                     runHealthMonitorForCategory.run();
@@ -5597,9 +5883,12 @@ public class MainActivity extends Activity {
                 freeOptionsAction[0] = openFreeOptions;
 
                 attachTvListLongPressAndLeftNav(channelList, () -> {
+                    String targetRowId = !submenuParent[0].isEmpty()
+                        ? (selectedLanguage[0].isEmpty() ? LANG_ALL_CAT : (LANG_PREFIX + selectedLanguage[0]))
+                        : selectedCategory[0];
                     int catIdx = 0;
                     for (int i = 0; i < categoryEntries.size(); i++) {
-                        if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                        if (categoryEntries.get(i)[0].equals(targetRowId)) {
                             catIdx = i;
                             break;
                         }
@@ -5646,9 +5935,12 @@ public class MainActivity extends Activity {
                     });
                 });
 
+                String initialTargetId = !submenuParent[0].isEmpty()
+                    ? (selectedLanguage[0].isEmpty() ? LANG_ALL_CAT : (LANG_PREFIX + selectedLanguage[0]))
+                    : selectedCategory[0];
                 int initialCatIdx = 0;
                 for (int i = 0; i < categoryEntries.size(); i++) {
-                    if (categoryEntries.get(i)[0].equals(selectedCategory[0])) {
+                    if (categoryEntries.get(i)[0].equals(initialTargetId)) {
                         initialCatIdx = i;
                         break;
                     }
@@ -9459,6 +9751,12 @@ public class MainActivity extends Activity {
         }
         if ("SERIES_DETAIL".equals(activeBrowseSection)) {
             exitSeriesDetailBack();
+            return;
+        }
+        if ("FREE TV".equals(activeBrowseSection) && freeSubmenuBackHandler != null) {
+            Runnable backAction = freeSubmenuBackHandler;
+            freeSubmenuBackHandler = null;
+            backAction.run();
             return;
         }
         if (activeRoot != null && navigationRail != null) {
