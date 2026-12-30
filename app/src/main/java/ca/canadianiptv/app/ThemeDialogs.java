@@ -197,6 +197,14 @@ final class ThemeDialogs {
             neutralLabel, onNeutral, negativeLabel, onNegative, false);
     }
 
+    static Dialog showMessagePrimaryFocus(Context ctx, String icon, String title, String message,
+            String positiveLabel, Runnable onPositive,
+            String neutralLabel, Runnable onNeutral,
+            String negativeLabel, Runnable onNegative) {
+        return showMessageInternal(ctx, icon, title, message, positiveLabel, onPositive,
+            neutralLabel, onNeutral, negativeLabel, onNegative, true);
+    }
+
     static Dialog showResumePrompt(Context ctx, String title, String message,
             String resumeLabel, Runnable onResume,
             String restartLabel, Runnable onRestart) {

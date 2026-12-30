@@ -169,12 +169,24 @@ public class MainActivity extends Activity {
     private static final String IPTV_ORG_CATEGORY_URL = "https://iptv-org.github.io/iptv/index.category.m3u";
     private static final String FREE_TV_CANADA_MD_URL = "https://raw.githubusercontent.com/Free-TV/IPTV/master/lists/canada.md";
     private static final String[][] FREE_SOURCES = {
-        {"freetv_ca", "🇨🇦 Canada (Free-TV)", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "canada"},
-        {"iptvorg_ca", "🇨🇦 Canada (iptv-org)", "https://iptv-org.github.io/iptv/countries/ca.m3u", ""},
-        {"iptvorg_us", "🇺🇸 USA (iptv-org)", "https://iptv-org.github.io/iptv/countries/us.m3u", ""},
-        {"iptvorg_uk", "🇬🇧 UK (iptv-org)", "https://iptv-org.github.io/iptv/countries/uk.m3u", ""},
-        {"iptvorg_au", "🇦🇺 Australia (iptv-org)", "https://iptv-org.github.io/iptv/countries/au.m3u", ""},
+        {"freetv_ca", "🇨🇦 Canada (Free-TV & Public)", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "canada"},
+        {"iptvorg_ca", "🇨🇦 Canada (Public iptv-org)", "https://iptv-org.github.io/iptv/countries/ca.m3u", ""},
+        {"iptvorg_us", "🇺🇸 USA (Public iptv-org)", "https://iptv-org.github.io/iptv/countries/us.m3u", ""},
+        {"iptvorg_uk", "🇬🇧 UK (Public iptv-org)", "https://iptv-org.github.io/iptv/countries/uk.m3u", ""},
+        {"iptvorg_au", "🇦🇺 Australia (Public iptv-org)", "https://iptv-org.github.io/iptv/countries/au.m3u", ""},
         {"iptvorg_eng", "🌐 English Worldwide", "https://iptv-org.github.io/iptv/languages/eng.m3u", ""}
+    };
+    private static final String[][] FAST_FREE_SOURCES = {
+        {"fast_pluto_ca", "🇨🇦 Pluto TV (Canada)", "https://iptv-org.github.io/iptv/sources/ca_pluto.m3u", ""},
+        {"fast_pluto_us", "🇺🇸 Pluto TV (USA)", "https://iptv-org.github.io/iptv/sources/us_pluto.m3u", ""},
+        {"fast_pluto_uk", "🇬🇧 Pluto TV (UK)", "https://iptv-org.github.io/iptv/sources/uk_pluto.m3u", ""},
+        {"fast_samsung_ca", "🇨🇦 Samsung TV Plus (Canada)", "https://iptv-org.github.io/iptv/sources/ca_samsung.m3u", ""},
+        {"fast_samsung_us", "🇺🇸 Samsung TV Plus (USA)", "https://iptv-org.github.io/iptv/sources/us_samsung.m3u", ""},
+        {"fast_samsung_uk", "🇬🇧 Samsung TV Plus (UK)", "https://iptv-org.github.io/iptv/sources/uk_samsung.m3u", ""},
+        {"fast_samsung_au", "🇦🇺 Samsung TV Plus (Australia)", "https://iptv-org.github.io/iptv/sources/au_samsung.m3u", ""},
+        {"fast_plex_us", "🇺🇸 Plex Live TV (USA)", "https://iptv-org.github.io/iptv/sources/us_plex.m3u", ""},
+        {"fast_roku_us", "🇺🇸 Roku Channel (USA)", "https://iptv-org.github.io/iptv/sources/us_roku.m3u", ""},
+        {"fast_xumo_us", "🇺🇸 Xumo (USA)", "https://iptv-org.github.io/iptv/sources/us_xumo.m3u", ""}
     };
     private final ExecutorService playlistExecutor = Executors.newFixedThreadPool(3);
     private final Set<String> favourites = new LinkedHashSet<>();
@@ -285,10 +297,82 @@ public class MainActivity extends Activity {
             && saved.getBoolean("parental_lock_startup", false)
             && !saved.getString("parental_pin", "").isEmpty();
         if (lockStartup && !parentalUnlocked) {
-            verifyParentalPin("Unlock Canadian IPTV", "Enter your 4-digit PIN to start watching.", () -> launchInitialSection(saved), this::finish);
+            verifyParentalPin("Unlock Canadian IPTV", "Enter your 4-digit PIN to start watching.", () -> maybeShowFreeNoticeThenLaunch(saved), this::finish);
+        } else {
+            maybeShowFreeNoticeThenLaunch(saved);
+        }
+    }
+
+    private boolean includeFastFreeSources() {
+        return getSharedPreferences("canadian_iptv", MODE_PRIVATE)
+            .getBoolean("include_fast_free_sources", false);
+    }
+
+    private void maybeShowFreeNoticeThenLaunch(android.content.SharedPreferences saved) {
+        if (!saved.getBoolean("free_streams_notice_accepted", false)) {
+            openFreeStreamsNoticeDialog(true, () -> {
+                if (!isFinishing()) launchInitialSection(saved);
+            });
         } else {
             launchInitialSection(saved);
         }
+    }
+
+    private void openFreeStreamsNoticeDialog(boolean startupMode, Runnable onComplete) {
+        android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        boolean currentFast = prefs.getBoolean("include_fast_free_sources", false);
+        StringBuilder msg = new StringBuilder();
+        msg.append("Canadian IPTV does not host, upload, or guarantee broadcast rights for any Free TV streams. ");
+        msg.append("It only aggregates known open and free sources indexed by public community projects (Free-TV/IPTV and iptv-org).\n\n");
+        msg.append("• Public / FTA Only: Direct public and free-to-air broadcasters only (e.g., CBC, CPAC, TVO, BBC, NHK, DW).\n");
+        msg.append("• Community FAST Sources: Categorized Pluto TV, Samsung TV Plus, Plex, Roku & Xumo feeds by service and country. ");
+        msg.append("These rely on third-party redirects, may be geo-restricted, or can stop working under provider Terms of Use.\n");
+        msg.append("• Excluded: Tubi TV is excluded because its streams use DRM/token protection.\n\n");
+        msg.append(startupMode
+            ? "Choose which Free TV sources to load (you can change this anytime in Settings):"
+            : ("Current mode: " + (currentFast ? "All Open + FAST Sources" : "Public / FTA Broadcasters Only")));
+
+        final boolean[] finished = {false};
+        Runnable fireDone = () -> {
+            if (!finished[0]) {
+                finished[0] = true;
+                if (onComplete != null) onComplete.run();
+            }
+        };
+        android.app.Dialog dlg = ThemeDialogs.showMessagePrimaryFocus(
+            this,
+            "ⓘ",
+            "Free Streams & Open Sources",
+            msg.toString(),
+            "ALL OPEN + FAST",
+            () -> {
+                prefs.edit()
+                    .putBoolean("free_streams_notice_accepted", true)
+                    .putBoolean("include_fast_free_sources", true)
+                    .apply();
+                freeTvCatalogCache = null;
+                Toast.makeText(this, "Free TV: All Open + FAST sources enabled", Toast.LENGTH_SHORT).show();
+                fireDone.run();
+            },
+            "PUBLIC / FTA ONLY",
+            () -> {
+                prefs.edit()
+                    .putBoolean("free_streams_notice_accepted", true)
+                    .putBoolean("include_fast_free_sources", false)
+                    .apply();
+                freeTvCatalogCache = null;
+                Toast.makeText(this, "Free TV: Public / FTA broadcasters only", Toast.LENGTH_SHORT).show();
+                fireDone.run();
+            },
+            null,
+            null
+        );
+        dlg.setOnCancelListener(d -> {
+            if (!finished[0]) {
+                finished[0] = true;
+                if (startupMode && onComplete != null) onComplete.run();
+            }
+        });
     }
 
     private void reloadAppStateFromPrefs() {
@@ -736,6 +820,19 @@ public class MainActivity extends Activity {
                 prefs.edit().putBoolean("strip_group_prefixes", !stripPrefixes).apply();
                 renderSettingsScreen();
             });
+            boolean includeFastFree = prefs.getBoolean("include_fast_free_sources", false);
+            rows.add(new String[]{"I", "Free TV Community FAST Sources", "Include categorized Pluto TV, Samsung TV Plus, Plex, Roku & Xumo (Excludes DRM Tubi)", includeFastFree ? "ALL OPEN + FAST" : "PUBLIC / FTA ONLY"});
+            actions.add(() -> {
+                prefs.edit()
+                    .putBoolean("include_fast_free_sources", !includeFastFree)
+                    .putBoolean("free_streams_notice_accepted", true)
+                    .apply();
+                freeTvCatalogCache = null;
+                Toast.makeText(this, !includeFastFree ? "Free TV: All Open + FAST enabled" : "Free TV: Public / FTA only", Toast.LENGTH_SHORT).show();
+                renderSettingsScreen();
+            });
+            rows.add(new String[]{"I", "Free Streams & Open Sources Notice", "View disclaimer on open/free sources & FAST Terms of Use", "VIEW NOTICE"});
+            actions.add(() -> openFreeStreamsNoticeDialog(false, this::renderSettingsScreen));
             rows.add(new String[]{"I", "Manage Hidden Groups", "Restore groups you manually hid in TV Guide", hiddenCount == 0 ? "None hidden" : hiddenCount + " hidden"});
             actions.add(this::openManageHiddenGroupsDialog);
 
@@ -3623,7 +3720,7 @@ public class MainActivity extends Activity {
                         }, searchExecutor));
 
                 java.util.concurrent.CompletableFuture<FreeTvCatalogData> freeFut = !needFree ? null
-                    : (freeTvCatalogCache != null
+                    : (freeTvCatalogCache != null && freeTvCatalogCache.includeFast == includeFastFreeSources()
                         ? java.util.concurrent.CompletableFuture.completedFuture(freeTvCatalogCache)
                         : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                             try { return loadFreeTvCatalog(false); } catch (Exception e) { return null; }
@@ -4398,17 +4495,20 @@ public class MainActivity extends Activity {
         final LinkedHashMap<String, String> categories; // catId -> title
         final java.util.HashMap<String, Integer> catCounts;
         final int reachedSources;
+        final boolean includeFast;
 
         FreeTvCatalogData(ArrayList<String[]> channels,
                 java.util.HashMap<String, Set<String>> catMembership,
                 LinkedHashMap<String, String> categories,
                 java.util.HashMap<String, Integer> catCounts,
-                int reachedSources) {
+                int reachedSources,
+                boolean includeFast) {
             this.channels = channels;
             this.catMembership = catMembership;
             this.categories = categories;
             this.catCounts = catCounts;
             this.reachedSources = reachedSources;
+            this.includeFast = includeFast;
         }
     }
 
@@ -4578,8 +4678,83 @@ public class MainActivity extends Activity {
         return parsed;
     }
 
+    private static boolean isTubiStreamUrl(String lowerUrl) {
+        return lowerUrl.contains("tubi.io")
+            || lowerUrl.contains("tubi.video")
+            || lowerUrl.contains("tubitv.com");
+    }
+
+    private static String[] classifyFastFreeStream(String streamUrl, String chName, String fallbackSrcId) {
+        if (streamUrl == null || streamUrl.isEmpty()) return null;
+        String low = streamUrl.toLowerCase(Locale.ROOT);
+        if (isTubiStreamUrl(low)) {
+            return new String[]{"BLOCKED_TUBI", ""};
+        }
+        if (fallbackSrcId != null && fallbackSrcId.startsWith("fast_")) {
+            for (String[] fsrc : FAST_FREE_SOURCES) {
+                if (fsrc[0].equals(fallbackSrcId)) {
+                    return new String[]{fsrc[0], fsrc[1]};
+                }
+            }
+        }
+        String nameLow = chName == null ? "" : (" " + chName.toLowerCase(Locale.ROOT) + " ");
+        String region = "";
+        if ("iptvorg_ca".equals(fallbackSrcId) || low.contains("-ca.") || low.contains("-ca/")
+                || low.contains("samsungca") || nameLow.contains(" canada") || nameLow.contains(" (ca)")) {
+            region = "ca";
+        } else if ("iptvorg_uk".equals(fallbackSrcId) || low.contains("-uk.") || low.contains("-gb.")
+                || low.contains("-uk/") || low.contains("samsunguk") || nameLow.contains(" (uk)") || nameLow.contains(" uk ")) {
+            region = "uk";
+        } else if ("iptvorg_au".equals(fallbackSrcId) || low.contains("-au.") || low.contains("-au/")
+                || low.contains("samsungau") || nameLow.contains(" australia") || nameLow.contains(" (au)")) {
+            region = "au";
+        } else if ("iptvorg_us".equals(fallbackSrcId) || low.contains("-us.") || low.contains("-us-")
+                || low.contains("-us/") || low.contains("samsungus") || low.contains("rokuus")
+                || nameLow.contains(" usa") || nameLow.contains(" (us)")) {
+            region = "us";
+        }
+
+        if (low.contains("jmp2.uk/plu-") || low.contains("pluto.tv/")
+                || low.contains("i.mjh.nz/plutotv") || low.contains("-pluto.") || low.contains("-pluto/")) {
+            if ("ca".equals(region)) return new String[]{"fast_pluto_ca", "🇨🇦 Pluto TV (Canada)"};
+            if ("uk".equals(region)) return new String[]{"fast_pluto_uk", "🇬🇧 Pluto TV (UK)"};
+            if ("us".equals(region)) return new String[]{"fast_pluto_us", "🇺🇸 Pluto TV (USA)"};
+            return new String[]{"fast_pluto_intl", "🌐 Pluto TV (Global)"};
+        }
+        if (low.contains("samsung.wurl.tv") || low.contains("jmp2.uk/stvp-")
+                || low.contains("samsungca") || low.contains("samsungus")
+                || low.contains("samsunguk") || low.contains("samsungau")
+                || low.contains("samsungheadend") || low.contains("-samsung.")) {
+            if ("ca".equals(region)) return new String[]{"fast_samsung_ca", "🇨🇦 Samsung TV Plus (Canada)"};
+            if ("uk".equals(region)) return new String[]{"fast_samsung_uk", "🇬🇧 Samsung TV Plus (UK)"};
+            if ("au".equals(region)) return new String[]{"fast_samsung_au", "🇦🇺 Samsung TV Plus (Australia)"};
+            if ("us".equals(region)) return new String[]{"fast_samsung_us", "🇺🇸 Samsung TV Plus (USA)"};
+            return new String[]{"fast_samsung_intl", "🌐 Samsung TV Plus (Global)"};
+        }
+        if (low.contains(".plex.wurl.tv") || low.contains("/dist/plex/")
+                || low.contains("-plex/") || low.contains("-plex.") || low.contains("-plex-us")
+                || low.contains("-plex-ca") || low.contains("-plex-uk")) {
+            if ("us".equals(region)) return new String[]{"fast_plex_us", "🇺🇸 Plex Live TV (USA)"};
+            return new String[]{"fast_plex_intl", "🌐 Plex Live TV (Global)"};
+        }
+        if (low.contains(".roku.wurl.tv") || low.contains("/dist/roku/")
+                || low.contains("-roku/") || low.contains("-roku.") || low.contains("circle-roku")) {
+            return "us".equals(region)
+                ? new String[]{"fast_roku_us", "🇺🇸 Roku Channel (USA)"}
+                : new String[]{"fast_roku_intl", "🌐 Roku Channel (Global)"};
+        }
+        if (low.contains(".xumo.wurl.tv") || low.contains("/dist/xumo/")
+                || low.contains("-xumo-") || low.contains("-xumo.") || low.contains("-xumo/")) {
+            return "us".equals(region)
+                ? new String[]{"fast_xumo_us", "🇺🇸 Xumo (USA)"}
+                : new String[]{"fast_xumo_intl", "🌐 Xumo (Global)"};
+        }
+        return null;
+    }
+
     private synchronized FreeTvCatalogData loadFreeTvCatalog(boolean forceRefresh) {
-        if (!forceRefresh && freeTvCatalogCache != null) {
+        final boolean includeFast = includeFastFreeSources();
+        if (!forceRefresh && freeTvCatalogCache != null && freeTvCatalogCache.includeFast == includeFast) {
             return freeTvCatalogCache;
         }
         android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
@@ -4588,12 +4763,21 @@ public class MainActivity extends Activity {
         ExecutorService pool = Executors.newFixedThreadPool(4);
         ArrayList<java.util.concurrent.Future<ArrayList<String[]>>> futures = new ArrayList<>();
         try {
-            for (String[] src : FREE_SOURCES) {
+            futures.add(pool.submit(() -> parseFreeTvMarkdownSource(
+                FREE_SOURCES[0][0], FREE_SOURCES[0][1], FREE_TV_CANADA_MD_URL, forceRefresh)));
+            futures.add(pool.submit(() -> parseFreeM3uSource(
+                FREE_SOURCES[0][0], FREE_SOURCES[0][1], FREE_SOURCES[0][2], FREE_SOURCES[0][3], false, hideAdult, forceRefresh)));
+            if (includeFast) {
+                for (String[] fsrc : FAST_FREE_SOURCES) {
+                    futures.add(pool.submit(() -> parseFreeM3uSource(
+                        fsrc[0], fsrc[1], fsrc[2], fsrc[3], false, hideAdult, forceRefresh)));
+                }
+            }
+            for (int si = 1; si < FREE_SOURCES.length; si++) {
+                final String[] src = FREE_SOURCES[si];
                 futures.add(pool.submit(() -> parseFreeM3uSource(
                     src[0], src[1], src[2], src[3], false, hideAdult, forceRefresh)));
             }
-            futures.add(pool.submit(() -> parseFreeTvMarkdownSource(
-                FREE_SOURCES[0][0], FREE_SOURCES[0][1], FREE_TV_CANADA_MD_URL, forceRefresh)));
             futures.add(pool.submit(() -> parseFreeM3uSource(
                 "iptvorg_cat", "iptv-org", IPTV_ORG_CATEGORY_URL, "", true, hideAdult, forceRefresh)));
 
@@ -4614,21 +4798,42 @@ public class MainActivity extends Activity {
                         String logo = row[3];
                         String catId = row[4];
                         String catTitle = row[5];
-                        if (catId.startsWith("iptvorg_cat_") && !discoveredDynamicCats.containsKey(catId)) {
+
+                        String[] fastInfo = classifyFastFreeStream(streamUrl, chName, catId);
+                        if (fastInfo != null) {
+                            if ("BLOCKED_TUBI".equals(fastInfo[0]) || !includeFast) {
+                                continue;
+                            }
+                        }
+
+                        boolean isGenreCat = catId.startsWith("iptvorg_cat_");
+                        if (isGenreCat && !discoveredDynamicCats.containsKey(catId)) {
                             discoveredDynamicCats.put(catId, catTitle);
                         }
+
+                        String primaryCat = (!isGenreCat && fastInfo != null) ? fastInfo[0] : catId;
+                        String primarySource = (!isGenreCat && fastInfo != null) ? fastInfo[1] : dispSource;
+                        if (isGenreCat && fastInfo != null) {
+                            primarySource = fastInfo[1];
+                        }
+
                         String[] existing = byUrl.get(streamUrl);
                         if (existing == null) {
-                            String[] stored = new String[]{chName, dispSource, streamUrl, logo, catId};
+                            String initialCat = (isGenreCat && fastInfo != null) ? fastInfo[0] : primaryCat;
+                            String[] stored = new String[]{chName, primarySource, streamUrl, logo, initialCat};
                             byUrl.put(streamUrl, stored);
                             mergedChannels.add(stored);
                             Set<String> set = new java.util.HashSet<>();
-                            set.add(catId);
+                            set.add(primaryCat);
+                            if (fastInfo != null) set.add(fastInfo[0]);
                             membership.put(streamUrl, set);
                         } else {
                             if (existing[3].isEmpty() && !logo.isEmpty()) existing[3] = logo;
                             Set<String> set = membership.get(streamUrl);
-                            if (set != null) set.add(catId);
+                            if (set != null) {
+                                set.add(primaryCat);
+                                if (fastInfo != null) set.add(fastInfo[0]);
+                            }
                         }
                     }
                 } catch (Exception ignored) { }
@@ -4644,6 +4849,25 @@ public class MainActivity extends Activity {
             LinkedHashMap<String, String> orderedCategories = new LinkedHashMap<>();
             for (String[] src : FREE_SOURCES) {
                 orderedCategories.put(src[0], src[1]);
+            }
+            if (includeFast) {
+                for (String[] fsrc : FAST_FREE_SOURCES) {
+                    if (catCounts.getOrDefault(fsrc[0], 0) > 0) {
+                        orderedCategories.put(fsrc[0], fsrc[1]);
+                    }
+                }
+                String[][] intlFast = {
+                    {"fast_pluto_intl", "🌐 Pluto TV (Global)"},
+                    {"fast_samsung_intl", "🌐 Samsung TV Plus (Global)"},
+                    {"fast_plex_intl", "🌐 Plex Live TV (Global)"},
+                    {"fast_roku_intl", "🌐 Roku Channel (Global)"},
+                    {"fast_xumo_intl", "🌐 Xumo (Global)"}
+                };
+                for (String[] extra : intlFast) {
+                    if (catCounts.getOrDefault(extra[0], 0) > 0) {
+                        orderedCategories.put(extra[0], extra[1]);
+                    }
+                }
             }
             for (String prefCat : IPTV_ORG_CATEGORY_ORDER) {
                 String cid = "iptvorg_cat_" + prefCat.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
@@ -4664,7 +4888,7 @@ public class MainActivity extends Activity {
 
             mergedChannels.sort((a, b) -> compareForSort(a[0], b[0]));
             FreeTvCatalogData data = new FreeTvCatalogData(
-                mergedChannels, membership, orderedCategories, catCounts, reached);
+                mergedChannels, membership, orderedCategories, catCounts, reached, includeFast);
             freeTvCatalogCache = data;
             return data;
         } finally {
@@ -5175,7 +5399,8 @@ public class MainActivity extends Activity {
                     categoryAdapter.notifyDataSetChanged();
                     statusText.setText(filtered.size() + " shown • " + activeInCategory + " live • "
                         + inactiveInCategory + (hideInactive[0] ? " offline hidden" : " offline")
-                        + (uncheckedInCategory > 0 ? " • " + allChannels.size() + " total" : ""));
+                        + (uncheckedInCategory > 0 ? " • " + allChannels.size() + " total" : "")
+                        + " • " + (includeFastFreeSources() ? "Open + FAST" : "Public/FTA Only"));
 
                     int targetIndex = 0;
                     boolean matched = false;
@@ -5340,7 +5565,8 @@ public class MainActivity extends Activity {
                         isFav ? "☆  Remove from My List" : "★  Add to My List",
                         (h != null && h < 0) ? "▶  Try Playing Anyway" : "▶  Play " + chName,
                         "⇄  Other Versions (" + verCount + ")",
-                        "↻  Re-check Stream Health"
+                        "↻  Re-check Stream Health",
+                        "⚡  Free Sources: " + (includeFastFreeSources() ? "All Open + FAST" : "Public / FTA Only")
                     };
                     ThemeDialogs.showMenu(MainActivity.this, "▶", chName, options, -1, which -> {
                         if (which == 0) {
@@ -5359,6 +5585,11 @@ public class MainActivity extends Activity {
                                 boolean ok = probeStreamHealth(chUrl);
                                 streamHealth.put(chUrl, ok ? 1 : -1);
                                 runOnUiThread(scheduleRefresh);
+                            });
+                        } else if (which == 4) {
+                            openFreeStreamsNoticeDialog(false, () -> {
+                                freeTvCatalogCache = null;
+                                showLiveTv(true);
                             });
                         }
                     }, "CLOSE");
