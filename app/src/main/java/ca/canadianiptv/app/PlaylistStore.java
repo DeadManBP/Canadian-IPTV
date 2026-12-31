@@ -659,6 +659,9 @@ final class PlaylistStore {
             settings.put("auto_check_updates", prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, true));
             settings.put("include_fast_free_sources", prefs.getBoolean("include_fast_free_sources", false));
             settings.put("free_streams_notice_accepted", prefs.getBoolean("free_streams_notice_accepted", false));
+            settings.put("sub_pref_lang", prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng"));
+            settings.put("sub_text_sp", prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24));
+            settings.put("sub_style_mode", prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0));
             settings.put("parental_enabled", prefs.getBoolean("parental_enabled", false));
             settings.put("parental_lock_startup", prefs.getBoolean("parental_lock_startup", false));
             settings.put("parental_lock_settings", prefs.getBoolean("parental_lock_settings", false));
@@ -747,6 +750,9 @@ final class PlaylistStore {
                 if (s.has("auto_check_updates")) ed.putBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, s.optBoolean("auto_check_updates", true));
                 if (s.has("include_fast_free_sources")) ed.putBoolean("include_fast_free_sources", s.optBoolean("include_fast_free_sources", false));
                 if (s.has("free_streams_notice_accepted")) ed.putBoolean("free_streams_notice_accepted", s.optBoolean("free_streams_notice_accepted", false));
+                if (s.has("sub_pref_lang")) ed.putString(OpenSubtitlesV3Helper.PREF_SUB_LANG, s.optString("sub_pref_lang", "eng"));
+                if (s.has("sub_text_sp")) ed.putInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, s.optInt("sub_text_sp", 24));
+                if (s.has("sub_style_mode")) ed.putInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, s.optInt("sub_style_mode", 0));
                 if (s.has("parental_enabled")) ed.putBoolean("parental_enabled", s.optBoolean("parental_enabled", false));
                 if (s.has("parental_lock_startup")) ed.putBoolean("parental_lock_startup", s.optBoolean("parental_lock_startup", false));
                 if (s.has("parental_lock_settings")) ed.putBoolean("parental_lock_settings", s.optBoolean("parental_lock_settings", false));
