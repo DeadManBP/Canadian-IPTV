@@ -28,6 +28,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.HorizontalScrollView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.EditText;
@@ -123,10 +124,19 @@ public class MainActivity extends Activity {
             activePlayer.pause();
             playbackLog("LIFECYCLE paused player reason=" + reason);
         }
+        if (playerOpen && activeNativeMediaPlayer != null) {
+            try {
+                if (activeNativeMediaPlayer.isPlaying()) {
+                    playerPausedByLifecycle = true;
+                    activeNativeMediaPlayer.pause();
+                    playbackLog("LIFECYCLE paused native MediaPlayer reason=" + reason);
+                }
+            } catch (Throwable ignored) { }
+        }
     }
 
     @Override protected void onPause() {
-        playbackLog("ACTIVITY onPause playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        playbackLog("ACTIVITY onPause playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null || activeNativeMediaPlayer != null));
         pausePlaybackForLifecycle("onPause");
         super.onPause();
     }
@@ -134,14 +144,19 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         AppUpdater.onHostResume(this);
-        playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null) + " pausedByLifecycle=" + playerPausedByLifecycle);
+        playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null || activeNativeMediaPlayer != null) + " pausedByLifecycle=" + playerPausedByLifecycle);
         if (playerOpen && activePlayer != null && playerPausedByLifecycle) {
             playerPausedByLifecycle = false;
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             activePlayer.play();
             if (playbackWatchdogStarter != null) playbackWatchdogStarter.run();
             playbackLog("LIFECYCLE resumed player");
-        } else if (playerOpen && activePlayer == null && liveReconnectRunnable == null
+        } else if (playerOpen && activeNativeMediaPlayer != null && playerPausedByLifecycle) {
+            playerPausedByLifecycle = false;
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            try { activeNativeMediaPlayer.start(); } catch (Throwable ignored) { }
+            playbackLog("LIFECYCLE resumed native MediaPlayer");
+        } else if (playerOpen && activePlayer == null && activeNativeMediaPlayer == null && liveReconnectRunnable == null
                 && !currentPlaybackIsVod && !lastPlayedPlaybackUrl.isEmpty()) {
             playbackLog("LIFECYCLE reconnecting live channel cleared during pause");
             playStreamInternal(lastPlayedPlaybackTitle, lastPlayedPlaybackUrl, 0, 0L, false, 0L, false, true);
@@ -149,7 +164,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
-        playbackLog("ACTIVITY onStop playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null));
+        playbackLog("ACTIVITY onStop playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null || activeNativeMediaPlayer != null));
         pausePlaybackForLifecycle("onStop");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         super.onStop();
@@ -227,6 +242,7 @@ public class MainActivity extends Activity {
     private String providerActiveCons = "";
     private String providerMaxCons = "";
     private ExoPlayer activePlayer;
+    private android.media.MediaPlayer activeNativeMediaPlayer;
     private PlayerView activePlayerView;
     private boolean playerOpen = false;
     private boolean playerPausedByLifecycle = false;
@@ -8538,31 +8554,29 @@ public class MainActivity extends Activity {
 
     private String buildPlaybackErrorDetail(PlaybackException error) {
         StringBuilder sb = new StringBuilder();
+        boolean hasDiag = isAudioTrackFailure(error) && lastAudioTrackDiag != null && !lastAudioTrackDiag.isEmpty();
+        if (hasDiag) {
+            sb.append("Diag: ").append(lastAudioTrackDiag);
+        }
         String msg = error == null ? null : error.getMessage();
         if (msg != null && !msg.trim().isEmpty()) {
+            if (sb.length() > 0) sb.append("\n");
             sb.append(msg.trim());
-        } else {
+        } else if (sb.length() == 0) {
             sb.append("No additional decoder or network details were provided.");
         }
         Throwable c = error == null ? null : error.getCause();
         int depth = 0;
-        while (c != null && depth < 4) {
+        while (c != null && depth < 3) {
             String cm = c.getMessage();
-            sb.append("\nCause: ").append(c.getClass().getSimpleName());
-            if (cm != null && !cm.trim().isEmpty()) {
-                sb.append(": ").append(cm.trim());
-            }
-            Throwable[] sup = c.getSuppressed();
-            if (sup != null && sup.length > 0 && sup[0] != null) {
-                sb.append(" [suppressed: ").append(sup[0].getClass().getSimpleName());
-                if (sup[0].getMessage() != null) sb.append(": ").append(sup[0].getMessage());
-                sb.append("]");
+            if (!(hasDiag && cm != null && cm.contains("AudioTrack init failed:"))) {
+                sb.append("\nCause: ").append(c.getClass().getSimpleName());
+                if (cm != null && !cm.trim().isEmpty()) {
+                    sb.append(": ").append(cm.trim());
+                }
             }
             c = c.getCause();
             depth++;
-        }
-        if (isAudioTrackFailure(error) && lastAudioTrackDiag != null && !lastAudioTrackDiag.isEmpty()) {
-            sb.append("\nAudioTrack diag: ").append(lastAudioTrackDiag);
         }
         return sb.toString();
     }
@@ -8766,6 +8780,7 @@ public class MainActivity extends Activity {
             }
 
             if (config.offload || !androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding)) {
+                diag.append("devs=").append(describeOutputDevices());
                 lastAudioTrackDiag = diag.toString();
                 if (primaryErr != null) throw primaryErr;
                 throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
@@ -8804,9 +8819,36 @@ public class MainActivity extends Activity {
                 return recovered;
             }
 
+            diag.append("devs=").append(describeOutputDevices());
             lastAudioTrackDiag = diag.toString();
             playbackLog("AUDIO-TRACK EXHAUSTED " + lastAudioTrackDiag);
             throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
+        }
+
+        private String describeOutputDevices() {
+            try {
+                android.media.AudioManager am = (android.media.AudioManager) getSystemService(android.content.Context.AUDIO_SERVICE);
+                if (am == null) return "none";
+                android.media.AudioDeviceInfo[] infos = am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS);
+                if (infos == null || infos.length == 0) return "empty";
+                StringBuilder out = new StringBuilder("[");
+                int added = 0;
+                for (android.media.AudioDeviceInfo d : infos) {
+                    if (d == null) continue;
+                    int tp = d.getType();
+                    if (tp == 18 || tp == 7) continue;
+                    if (added > 0) out.append(",");
+                    String name = tp == 9 ? "HDMI" : tp == 10 ? "ARC" : tp == 29 ? "eARC"
+                        : tp == 8 ? "BT" : tp == 2 ? "SPK" : tp == 11 ? "USB" : ("T" + tp);
+                    out.append(name).append("(r=").append(java.util.Arrays.toString(d.getSampleRates()))
+                        .append(",e=").append(java.util.Arrays.toString(d.getEncodings())).append(")");
+                    added++;
+                    if (added >= 3 || out.length() > 160) break;
+                }
+                return out.append("]").toString();
+            } catch (Throwable t) {
+                return "err:" + t.getClass().getSimpleName();
+            }
         }
     }
 
@@ -8884,6 +8926,31 @@ public class MainActivity extends Activity {
             toRelease.stop();
             toRelease.clearMediaItems();
             toRelease.release();
+        }
+        if (activeNativeMediaPlayer != null) {
+            android.media.MediaPlayer mpToRelease = activeNativeMediaPlayer;
+            try {
+                long rawDur = Math.max(0L, mpToRelease.getDuration());
+                long pos = Math.max(0L, mpToRelease.getCurrentPosition());
+                long dur = Math.max(rawDur, currentVodExpectedDurMs);
+                if (currentPlaybackIsVod && !lastPlayedPlaybackUrl.isEmpty()
+                        && !(currentPlaybackCompleted && lastPlayedPlaybackUrl.equals(currentPlaybackCompletedUrl))
+                        && dur > 60000L) {
+                    PlaylistStore.saveVodProgress(
+                        getSharedPreferences("canadian_iptv", MODE_PRIVATE),
+                        lastPlayedPlaybackUrl,
+                        pos,
+                        dur,
+                        pos >= (long) (dur * 0.92));
+                }
+            } catch (Exception ignored) { }
+            currentPlaybackIsVod = false;
+            currentVodExpectedDurMs = 0L;
+            activeNativeMediaPlayer = null;
+            try { mpToRelease.setDisplay(null); } catch (Throwable ignored) { }
+            try { mpToRelease.stop(); } catch (Throwable ignored) { }
+            try { mpToRelease.reset(); } catch (Throwable ignored) { }
+            try { mpToRelease.release(); } catch (Throwable ignored) { }
         }
     }
 
@@ -9174,6 +9241,9 @@ public class MainActivity extends Activity {
             ? "⚡  Switch Stream to Hardware Decoder (SurfaceView)"
             : "🛡  Switch Stream to Compatibility Decoder (SW + TextureView)");
         actions.add(() -> playStreamInternal(title, currentUrl, compatMode ? 1 : 2, resumePos, isVod, expectedDurMs, true));
+
+        labels.add("🎬  Switch Stream to Native System Player (MediaPlayer)");
+        actions.add(() -> playWithNativeMediaPlayer(title, currentUrl, resumePos, isVod, expectedDurMs, false));
 
         String tsUrl = PlaylistStore.rewriteLiveOutputFormat(currentUrl, "ts");
         String m3u8Url = PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8");
@@ -10215,32 +10285,47 @@ public class MainActivity extends Activity {
                     }
                 }
                 boolean audioFailure = isAudioTrackFailure(error);
-                if (audioFailure && audioRecoveryAttemptsForUrl < (isVod ? 3 : 4)) {
+                if (audioFailure && audioRecoveryAttemptsForUrl < 3) {
                     audioRecoveryAttemptsForUrl++;
                     safeAudioModeForUrl = true;
+                    long errPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                    if (audioRecoveryAttemptsForUrl >= 3) {
+                        String savedDiag = lastAudioTrackDiag;
+                        releaseActivePlayer();
+                        lastAudioTrackDiag = savedDiag;
+                        final long recoverySid = livePlaySessionId;
+                        playbackLog("AUDIO-RECOVERY switching to Native MediaPlayer sid=" + recoverySid + " diag=" + savedDiag);
+                        android.widget.Toast.makeText(MainActivity.this,
+                            "Switching to system MediaPlayer audio path…", android.widget.Toast.LENGTH_SHORT).show();
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                            if (playerOpen && activePlayer == null && activeNativeMediaPlayer == null && recoverySid == livePlaySessionId) {
+                                playWithNativeMediaPlayer(streamTitle, currentUrl, isVod ? errPos : 0L, isVod, expectedDurMs, false);
+                            }
+                        }, 1200L);
+                        return;
+                    }
                     long backoffMs = audioRecoveryAttemptsForUrl == 1 ? 1800L : 2200L;
                     if (!isVod) {
                         liveAutoReconnectAttempts++;
-                        int nextStage = audioRecoveryAttemptsForUrl <= 2 ? recoveryStage : Math.min(2, recoveryStage + 1);
+                        int nextStage = recoveryStage;
                         playbackLog("LIVE AUDIO-RECOVERY code=" + error.getErrorCodeName()
                             + " audioAttempt=" + audioRecoveryAttemptsForUrl + " nextStage=" + nextStage);
                         scheduleLiveReconnect(streamTitle, currentUrl, nextStage,
                             audioRecoveryAttemptsForUrl == 1
                                 ? "Switching to compatible stereo audio…"
-                                : "Retrying safe audio mode (" + audioRecoveryAttemptsForUrl + "/4)…",
+                                : "Retrying alternate audio sample rate…",
                             backoffMs);
                     } else {
-                        long errPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, player.getCurrentPosition()) : 0L;
                         releaseActivePlayer();
                         final long recoverySid = livePlaySessionId;
                         playbackLog("VOD AUDIO-RECOVERY code=" + error.getErrorCodeName() + " audioAttempt=" + audioRecoveryAttemptsForUrl + " pos=" + errPos);
                         android.widget.Toast.makeText(MainActivity.this,
                             audioRecoveryAttemptsForUrl == 1
                                 ? "Switching to compatible stereo audio…"
-                                : "Retrying safe audio mode…",
+                                : "Retrying alternate audio sample rate…",
                             android.widget.Toast.LENGTH_SHORT).show();
                         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                            if (playerOpen && activePlayer == null && recoverySid == livePlaySessionId) {
+                            if (playerOpen && activePlayer == null && activeNativeMediaPlayer == null && recoverySid == livePlaySessionId) {
                                 playStreamInternal(streamTitle, currentUrl, recoveryStage, errPos, true, expectedDurMs, true);
                             }
                         }, backoffMs);
@@ -10266,18 +10351,19 @@ public class MainActivity extends Activity {
                 String message = (isVod ? "Title: " : "Channel: ") + streamTitle
                     + "\nError: " + error.getErrorCodeName()
                     + "\nMode: " + modeName
-                    + "\n\n" + fullDetail
-                    + "\n\nThis can happen when a stream is damaged, offline, geo-restricted, or uses a video profile the TV cannot decode.";
+                    + "\n\n" + fullDetail;
                 Dialog errDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Playback issue", message,
                     "RETRY", () -> {
                         audioRecoveryAttemptsForUrl = Math.min(1, audioRecoveryAttemptsForUrl);
                         playStreamInternal(streamTitle, currentUrl, 1, errPos, isVod, expectedDurMs, true);
                     },
-                    compatMode ? null : "COMPAT MODE",
-                    compatMode ? null : () -> {
-                        audioRecoveryAttemptsForUrl = Math.min(1, audioRecoveryAttemptsForUrl);
-                        playStreamInternal(streamTitle, currentUrl, 2, errPos, isVod, expectedDurMs, true);
-                    },
+                    audioFailure ? "NATIVE PLAYER" : (compatMode ? null : "COMPAT MODE"),
+                    audioFailure
+                        ? () -> playWithNativeMediaPlayer(streamTitle, currentUrl, errPos, isVod, expectedDurMs, false)
+                        : (compatMode ? null : () -> {
+                            audioRecoveryAttemptsForUrl = Math.min(1, audioRecoveryAttemptsForUrl);
+                            playStreamInternal(streamTitle, currentUrl, 2, errPos, isVod, expectedDurMs, true);
+                        }),
                     isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
                 errDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
             }
@@ -10302,6 +10388,392 @@ public class MainActivity extends Activity {
         }
         player.prepare();
         player.play();
+    }
+
+    private void playWithNativeMediaPlayer(String title, String url, long resumeSeekMs,
+            final boolean isVod, final long expectedDurMs, final boolean triedRawFallback) {
+        cancelPendingLiveReconnect();
+        final long sessionToken = ++livePlaySessionId;
+        String preservedDiag = lastAudioTrackDiag;
+        releaseActivePlayer();
+        lastAudioTrackDiag = preservedDiag;
+
+        final String streamTitle = title == null ? "" : title;
+        final String currentUrl = url == null ? "" : url;
+        if (currentUrl.isEmpty()) {
+            exitPlayerToChannels();
+            return;
+        }
+        currentPlaybackIsVod = isVod;
+        currentVodExpectedDurMs = expectedDurMs;
+        currentPlaybackCompleted = false;
+        currentPlaybackCompletedUrl = "";
+        lastLiveReconnectUrl = currentUrl;
+        lastPlayedPlaybackTitle = streamTitle;
+        lastPlayedPlaybackUrl = currentUrl;
+        if (!isVod) {
+            lastInteractedMediaKey = "L:" + currentUrl;
+            lastPlayedChannelName = streamTitle;
+            lastPlayedChannelUrl = currentUrl;
+        }
+
+        String candidateUrl = (!triedRawFallback && !isVod && !isHlsStreamUrl(currentUrl))
+            ? PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8")
+            : currentUrl;
+        if (candidateUrl == null || candidateUrl.isEmpty()) candidateUrl = currentUrl;
+        final String playUrl = candidateUrl;
+        final boolean canTryRawFallback = !triedRawFallback && !playUrl.equals(currentUrl);
+        playbackLog("NATIVE PLAY start title=" + streamTitle + " url=" + playUrl + " rawFallback=" + triedRawFallback);
+
+        android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        int overscanDp = prefs.getInt("screen_margin_dp", 0);
+        int overscanPx = dp(overscanDp);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        frame.setFocusable(true);
+        frame.setFocusableInTouchMode(true);
+
+        androidx.media3.ui.AspectRatioFrameLayout aspectFrame = new androidx.media3.ui.AspectRatioFrameLayout(this);
+        aspectFrame.setResizeMode(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT);
+        aspectFrame.setAspectRatio(16f / 9f);
+        frame.addView(aspectFrame, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+
+        android.view.SurfaceView surfaceView = new android.view.SurfaceView(this);
+        surfaceView.setKeepScreenOn(true);
+        aspectFrame.addView(surfaceView, new FrameLayout.LayoutParams(-1, -1));
+
+        ProgressBar bufferingSpinner = new ProgressBar(this);
+        bufferingSpinner.setIndeterminate(true);
+        bufferingSpinner.getIndeterminateDrawable().setColorFilter(RED, android.graphics.PorterDuff.Mode.SRC_IN);
+        frame.addView(bufferingSpinner, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable overlayBg = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{Color.argb(182, 10, 12, 16), Color.argb(238, 10, 12, 16)}
+        );
+        if (overscanPx > 0) {
+            overlayBg.setCornerRadius(dp(10));
+            overlayBg.setStroke(dp(1), DIVIDER);
+        }
+        overlay.setBackground(overlayBg);
+        overlay.setClickable(true);
+        overlay.setVisibility(View.GONE);
+
+        if (overscanPx == 0) {
+            View topAccent = new View(this);
+            topAccent.setBackgroundColor(Color.argb(85, 255, 255, 255));
+            overlay.addView(topAccent, params(-1, 1));
+        }
+
+        LinearLayout infoRow = new LinearLayout(this);
+        infoRow.setOrientation(LinearLayout.HORIZONTAL);
+        infoRow.setGravity(Gravity.CENTER_VERTICAL);
+        infoRow.setPadding(dp(18), dp(8), dp(18), dp(4));
+        overlay.addView(infoRow, params(-1, -2));
+
+        TextView nowPlayingLabel = text("▶  " + streamTitle + "  [System Player]", 13, WHITE, true);
+        nowPlayingLabel.setSingleLine(true);
+        nowPlayingLabel.setEllipsize(TextUtils.TruncateAt.END);
+        infoRow.addView(nowPlayingLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView infoRightLabel = text("BACK TO HIDE", 10, MUTED, true);
+        infoRightLabel.setSingleLine(true);
+        infoRow.addView(infoRightLabel, params(-2, -2));
+
+        HorizontalScrollView barScroll = new HorizontalScrollView(this);
+        barScroll.setHorizontalScrollBarEnabled(false);
+        barScroll.setFocusable(false);
+        overlay.addView(barScroll, params(-1, -2));
+
+        LinearLayout barRow = new LinearLayout(this);
+        barRow.setOrientation(LinearLayout.HORIZONTAL);
+        barRow.setGravity(Gravity.CENTER_VERTICAL);
+        barRow.setPadding(dp(18), dp(6), dp(18), dp(8));
+        barScroll.addView(barRow, params(-2, -2));
+
+        int navRest = Color.argb(190, 28, 34, 44);
+        int navStroke = Color.argb(80, 255, 255, 255);
+        int activeRest = Color.argb(210, 72, 22, 28);
+        int activeStroke = RED;
+
+        TextView menuBtn = overlayPill("☰  Menu", navRest, navStroke, 0);
+        LinearLayout.LayoutParams btnLp = params(-2, 36);
+        btnLp.rightMargin = dp(8);
+        barRow.addView(menuBtn, btnLp);
+        menuBtn.setOnClickListener(v -> exitPlayerToTarget("HOME"));
+
+        TextView guideBtn = overlayPill("▦  TV Guide", navRest, navStroke, 0);
+        barRow.addView(guideBtn, btnLp);
+        guideBtn.setOnClickListener(v -> exitPlayerToTarget("GUIDE"));
+
+        TextView playPauseBtn = overlayPill("⏸  Pause", navRest, navStroke, 0);
+        barRow.addView(playPauseBtn, btnLp);
+
+        TextView aspectBtn = overlayPill("📐  Fit", navRest, navStroke, 0);
+        barRow.addView(aspectBtn, btnLp);
+
+        TextView sleepBtn = overlayPill("⏰  Sleep", navRest, navStroke, 0);
+        barRow.addView(sleepBtn, btnLp);
+
+        TextView exoBtn = overlayPill("⚡  ExoPlayer", navRest, navStroke, 0);
+        barRow.addView(exoBtn, params(-2, 36));
+
+        View rowSep = new View(this);
+        rowSep.setBackgroundColor(Color.argb(40, 255, 255, 255));
+        LinearLayout.LayoutParams rowSepLp = params(-1, 1);
+        rowSepLp.leftMargin = dp(18);
+        rowSepLp.rightMargin = dp(18);
+        overlay.addView(rowSep, rowSepLp);
+
+        HorizontalScrollView recentScroll = new HorizontalScrollView(this);
+        recentScroll.setHorizontalScrollBarEnabled(false);
+        recentScroll.setFocusable(false);
+        overlay.addView(recentScroll, params(-1, -2));
+
+        LinearLayout recentContainer = new LinearLayout(this);
+        recentContainer.setOrientation(LinearLayout.HORIZONTAL);
+        recentContainer.setGravity(Gravity.CENTER_VERTICAL);
+        recentContainer.setPadding(dp(18), dp(8), dp(18), dp(12));
+        recentScroll.addView(recentContainer, params(-2, -2));
+
+        final android.media.MediaPlayer mp = new android.media.MediaPlayer();
+        activeNativeMediaPlayer = mp;
+        final boolean[] surfaceReady = {false};
+        final boolean[] mediaPrepared = {false};
+        final int[] aspectMode = {0};
+
+        Runnable rebuildOverlayControls = () -> {
+            if (activeNativeMediaPlayer != mp || !playerOpen) return;
+            boolean playingNow = false;
+            try { playingNow = mp.isPlaying(); } catch (Throwable ignored) { }
+            playPauseBtn.setText(playingNow ? "⏸  Pause" : "▶  Play");
+            aspectBtn.setText(aspectMode[0] == 0 ? "📐  Fit" : (aspectMode[0] == 1 ? "📐  Fill" : "📐  Zoom"));
+            boolean sleepOn = sleepTimerEndAtMs > System.currentTimeMillis() && !sleepTimerLabel.isEmpty();
+            sleepBtn.setText(sleepOn ? "⏰  " + sleepTimerLabel : "⏰  Sleep");
+
+            recentContainer.removeAllViews();
+            TextView recLabel = text("RECENT:", 10, MUTED, true);
+            recLabel.setLetterSpacing(0.05f);
+            LinearLayout.LayoutParams rlLp = params(-2, -2);
+            rlLp.rightMargin = dp(10);
+            recentContainer.addView(recLabel, rlLp);
+            if (recentChannels.isEmpty()) {
+                TextView emptyRecent = text("No recent channels", 12, MUTED, false);
+                emptyRecent.setPadding(dp(4), dp(6), dp(8), dp(6));
+                recentContainer.addView(emptyRecent, params(-2, -2));
+            } else {
+                for (String[] recent : recentChannels) {
+                    String rTitle = recent[0];
+                    String rUrl = recent[1];
+                    boolean isCurrent = rUrl.equals(currentUrl);
+                    int rest = isCurrent ? activeRest : Color.argb(175, 24, 29, 38);
+                    int stroke = isCurrent ? activeStroke : Color.argb(65, 255, 255, 255);
+                    TextView chip = overlayPill((isCurrent ? "▶  " : "") + rTitle, rest, stroke, 190);
+                    LinearLayout.LayoutParams cp = params(-2, 36);
+                    cp.rightMargin = dp(8);
+                    recentContainer.addView(chip, cp);
+                    chip.setOnClickListener(v -> {
+                        if (rUrl.equals(currentUrl)) hidePlayerOverlay();
+                        else playDemo(rTitle, rUrl, 0);
+                    });
+                }
+                TextView clearBtn = overlayPill("✕  Clear", activeRest, activeStroke, 0);
+                recentContainer.addView(clearBtn, params(-2, 36));
+                clearBtn.setOnClickListener(v -> {
+                    clearRecentChannels();
+                    if (playerOverlayRebuilder != null) playerOverlayRebuilder.run();
+                    menuBtn.requestFocus();
+                    resetPlayerOverlayAutoHide();
+                });
+            }
+        };
+
+        playPauseBtn.setOnClickListener(v -> {
+            try {
+                if (mp.isPlaying()) mp.pause();
+                else mp.start();
+            } catch (Throwable ignored) { }
+            rebuildOverlayControls.run();
+            resetPlayerOverlayAutoHide();
+        });
+        aspectBtn.setOnClickListener(v -> {
+            aspectMode[0] = (aspectMode[0] + 1) % 3;
+            aspectFrame.setResizeMode(aspectMode[0] == 0
+                ? androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+                : (aspectMode[0] == 1
+                    ? androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    : androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM));
+            rebuildOverlayControls.run();
+            resetPlayerOverlayAutoHide();
+        });
+        sleepBtn.setOnClickListener(v -> showSleepTimerDialog(rebuildOverlayControls));
+        exoBtn.setOnClickListener(v -> {
+            long pos = 0L;
+            try { if (isVod) pos = Math.max(0L, mp.getCurrentPosition()); } catch (Throwable ignored) { }
+            audioRecoveryAttemptsForUrl = 0;
+            safeAudioModeForUrl = false;
+            playStreamInternal(streamTitle, currentUrl, 0, pos, isVod, expectedDurMs, true, false);
+        });
+
+        playerOverlay = overlay;
+        playerOverlayRootFrame = frame;
+        playerOverlayRebuilder = rebuildOverlayControls;
+        playerOverlayFocusDefault = () -> menuBtn.post(menuBtn::requestFocus);
+
+        FrameLayout.LayoutParams overlayLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        if (overscanPx > 0) overlayLp.setMargins(overscanPx, 0, overscanPx, overscanPx);
+        frame.addView(overlay, overlayLp);
+        frame.setOnClickListener(v -> {
+            if (overlay.getVisibility() == View.VISIBLE) hidePlayerOverlay();
+            else showPlayerOverlay();
+        });
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+
+        playerOpen = true;
+        playerPausedByLifecycle = false;
+        resetInactivityTimer();
+        rebuildOverlayControls.run();
+        setContentView(frame);
+        frame.requestFocus();
+
+        surfaceView.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(android.view.SurfaceHolder holder) {
+                if (activeNativeMediaPlayer != mp || !playerOpen) return;
+                try { mp.setDisplay(holder); } catch (Throwable ignored) { }
+                surfaceReady[0] = true;
+                if (mediaPrepared[0] && !playerPausedByLifecycle) {
+                    try { mp.start(); } catch (Throwable ignored) { }
+                    rebuildOverlayControls.run();
+                }
+            }
+
+            @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) { }
+
+            @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {
+                surfaceReady[0] = false;
+                try { if (activeNativeMediaPlayer == mp) mp.setDisplay(null); } catch (Throwable ignored) { }
+            }
+        });
+
+        mp.setAudioAttributes(new android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_UNKNOWN)
+            .build());
+        mp.setScreenOnWhilePlaying(true);
+
+        mp.setOnVideoSizeChangedListener((p, width, height) -> {
+            if (activeNativeMediaPlayer == mp && width > 0 && height > 0) {
+                aspectFrame.setAspectRatio((float) width / (float) height);
+            }
+        });
+
+        mp.setOnInfoListener((p, what, extra) -> {
+            if (activeNativeMediaPlayer != mp) return false;
+            if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                bufferingSpinner.setVisibility(View.VISIBLE);
+            } else if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END
+                    || what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                bufferingSpinner.setVisibility(View.GONE);
+            }
+            return false;
+        });
+
+        mp.setOnPreparedListener(p -> {
+            if (activeNativeMediaPlayer != mp || !playerOpen) return;
+            playbackLog("NATIVE PLAY prepared title=" + streamTitle + " dur=" + p.getDuration());
+            bufferingSpinner.setVisibility(View.GONE);
+            mediaPrepared[0] = true;
+            if (isVod && resumeSeekMs > 0L) {
+                try { p.seekTo((int) Math.min(Integer.MAX_VALUE, resumeSeekMs)); } catch (Throwable ignored) { }
+            }
+            if (surfaceReady[0] && !playerPausedByLifecycle) {
+                try { p.start(); } catch (Throwable ignored) { }
+            }
+            rebuildOverlayControls.run();
+        });
+
+        mp.setOnCompletionListener(p -> {
+            if (activeNativeMediaPlayer != mp || !playerOpen || currentPlaybackCompleted) return;
+            if (!isVod) {
+                playbackLog("NATIVE PLAY completed live boundary — reconnecting");
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                    if (playerOpen && activeNativeMediaPlayer == mp && !playerPausedByLifecycle && sessionToken == livePlaySessionId) {
+                        playWithNativeMediaPlayer(streamTitle, currentUrl, 0L, false, 0L, false);
+                    }
+                }, 650L);
+            } else {
+                long curPos = 0L;
+                long rawDur = 0L;
+                try {
+                    curPos = Math.max(0L, p.getCurrentPosition());
+                    rawDur = Math.max(0L, p.getDuration());
+                } catch (Throwable ignored) { }
+                long dur = Math.max(rawDur, Math.max(curPos, expectedDurMs));
+                advanceOrCompletePlayback(currentUrl, curPos, dur, true, false);
+            }
+        });
+
+        mp.setOnErrorListener((p, what, extra) -> {
+            playbackLog("NATIVE PLAY error what=" + what + " extra=" + extra + " url=" + playUrl);
+            if (activeNativeMediaPlayer != mp || !playerOpen) return true;
+            if (canTryRawFallback) {
+                playWithNativeMediaPlayer(streamTitle, currentUrl, resumeSeekMs, isVod, expectedDurMs, true);
+                return true;
+            }
+            long rawErrPos = 0L;
+            try { if (isVod) rawErrPos = Math.max(0L, p.getCurrentPosition()); } catch (Throwable ignored) { }
+            final long errPos = rawErrPos;
+            String diagSnapshot = lastAudioTrackDiag;
+            releaseActivePlayer();
+            String msg = (isVod ? "Title: " : "Channel: ") + streamTitle
+                + "\nError: Native MediaPlayer (" + what + " / " + extra + ")";
+            if (diagSnapshot != null && !diagSnapshot.isEmpty()) {
+                msg += "\n\nDiag: " + diagSnapshot;
+            }
+            Dialog errDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Playback issue", msg,
+                "RETRY NATIVE", () -> playWithNativeMediaPlayer(streamTitle, currentUrl, errPos, isVod, expectedDurMs, false),
+                "EXOPLAYER", () -> {
+                    audioRecoveryAttemptsForUrl = 0;
+                    safeAudioModeForUrl = false;
+                    playStreamInternal(streamTitle, currentUrl, 0, errPos, isVod, expectedDurMs, true, false);
+                },
+                isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
+            errDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
+            return true;
+        });
+
+        try {
+            java.util.HashMap<String, String> headers = new java.util.HashMap<>();
+            headers.put("User-Agent", "CanadianIPTV/0.4 AndroidTV");
+            mp.setDataSource(this, Uri.parse(playUrl), headers);
+            mp.prepareAsync();
+        } catch (Throwable err) {
+            playbackLog("NATIVE PLAY prepare failed: " + err);
+            if (canTryRawFallback) {
+                playWithNativeMediaPlayer(streamTitle, currentUrl, resumeSeekMs, isVod, expectedDurMs, true);
+                return;
+            }
+            String diagSnapshot = lastAudioTrackDiag;
+            releaseActivePlayer();
+            String msg = (isVod ? "Title: " : "Channel: ") + streamTitle
+                + "\nError: Native MediaPlayer start failed (" + err.getClass().getSimpleName() + ")";
+            if (diagSnapshot != null && !diagSnapshot.isEmpty()) {
+                msg += "\n\nDiag: " + diagSnapshot;
+            }
+            Dialog errDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Playback issue", msg,
+                "RETRY", () -> playWithNativeMediaPlayer(streamTitle, currentUrl, resumeSeekMs, isVod, expectedDurMs, false),
+                null, null,
+                isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
+            errDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
+        }
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {

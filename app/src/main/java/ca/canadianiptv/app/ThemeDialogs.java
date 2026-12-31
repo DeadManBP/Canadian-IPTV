@@ -228,7 +228,7 @@ final class ThemeDialogs {
 
         ScrollView scroll = new ScrollView(ctx);
         scroll.setFocusable(false);
-        int maxH = Math.min(dp(ctx, 300), ctx.getResources().getDisplayMetrics().heightPixels / 2);
+        int maxH = Math.min(dp(ctx, 420), (ctx.getResources().getDisplayMetrics().heightPixels * 68) / 100);
         LinearLayout.LayoutParams scrLp = new LinearLayout.LayoutParams(-1, -2);
         body.addView(scroll, scrLp);
 
