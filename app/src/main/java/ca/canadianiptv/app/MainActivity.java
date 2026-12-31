@@ -60,6 +60,8 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.audio.SonicAudioProcessor;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DecoderCounters;
@@ -67,6 +69,10 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioCapabilities;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
@@ -232,6 +238,7 @@ public class MainActivity extends Activity {
     private int liveAutoReconnectAttempts = 0;
     private String lastLiveReconnectUrl = "";
     private long livePlaySessionId = 0L;
+    private boolean safeAudioModeForUrl = false;
     private LinearLayout activeRoot;
     private LinearLayout navigationRail;
     private boolean navigationRailHidden = false;
@@ -8504,6 +8511,48 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private boolean isAudioTrackFailure(PlaybackException error) {
+        if (error == null) return false;
+        int code = error.errorCode;
+        if (code == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED) {
+            return true;
+        }
+        String msg = error.getMessage();
+        return msg != null && msg.contains("MediaCodecAudioRenderer");
+    }
+
+    private static final class Normalize48kAudioProcessor implements AudioProcessor {
+        private final SonicAudioProcessor sonic = new SonicAudioProcessor();
+        private boolean active = false;
+
+        @Override public AudioFormat configure(AudioFormat inputAudioFormat) throws UnhandledAudioFormatException {
+            if (inputAudioFormat != null && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
+                    && inputAudioFormat.sampleRate > 0 && inputAudioFormat.sampleRate != 48000) {
+                sonic.setOutputSampleRateHz(48000);
+                AudioFormat out = sonic.configure(inputAudioFormat);
+                active = sonic.isActive();
+                return out;
+            }
+            sonic.reset();
+            active = false;
+            return AudioFormat.NOT_SET;
+        }
+
+        @Override public boolean isActive() { return active; }
+        @Override public void queueInput(java.nio.ByteBuffer inputBuffer) { if (active) sonic.queueInput(inputBuffer); }
+        @Override public void queueEndOfStream() { if (active) sonic.queueEndOfStream(); }
+        @Override public java.nio.ByteBuffer getOutput() { return active ? sonic.getOutput() : EMPTY_BUFFER; }
+        @Override public boolean isEnded() { return !active || sonic.isEnded(); }
+        @Override public void flush() { if (active) sonic.flush(); }
+        @Override public void reset() { active = false; sonic.reset(); }
+        @Override public long getDurationAfterProcessorApplied(long durationUs) {
+            return active ? sonic.getDurationAfterProcessorApplied(durationUs) : durationUs;
+        }
+    }
+
     private boolean isDecoderOrSurfaceFailure(PlaybackException error) {
         if (error == null) return false;
         int code = error.errorCode;
@@ -8639,11 +8688,17 @@ public class MainActivity extends Activity {
     }
 
     private MediaCodecSelector buildMediaCodecSelector(boolean preferSoftwareVideo) {
-        if (!preferSoftwareVideo) return MediaCodecSelector.DEFAULT;
+        return buildMediaCodecSelector(preferSoftwareVideo, false);
+    }
+
+    private MediaCodecSelector buildMediaCodecSelector(boolean preferSoftwareVideo, boolean preferSoftwareAudio) {
+        if (!preferSoftwareVideo && !preferSoftwareAudio) return MediaCodecSelector.DEFAULT;
         return (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
             List<MediaCodecInfo> defaults = MediaCodecSelector.DEFAULT.getDecoderInfos(
                 mimeType, requiresSecureDecoder, requiresTunnelingDecoder);
-            if (!MimeTypes.isVideo(mimeType) || defaults.isEmpty()) return defaults;
+            boolean preferSw = (preferSoftwareVideo && MimeTypes.isVideo(mimeType))
+                || (preferSoftwareAudio && MimeTypes.isAudio(mimeType));
+            if (!preferSw || defaults.isEmpty()) return defaults;
             ArrayList<MediaCodecInfo> software = new ArrayList<>();
             ArrayList<MediaCodecInfo> hardware = new ArrayList<>();
             for (MediaCodecInfo info : defaults) {
@@ -8999,6 +9054,7 @@ public class MainActivity extends Activity {
         final String currentUrl = url == null ? "" : url;
         if (!isReconnect && (recoveryStage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
             liveAutoReconnectAttempts = 0;
+            safeAudioModeForUrl = false;
         }
         lastLiveReconnectUrl = currentUrl;
         lastPlayedPlaybackTitle = streamTitle;
@@ -9020,9 +9076,32 @@ public class MainActivity extends Activity {
 
         // Keep hardware acceleration as the normal path unless user opted into Compatibility,
         // and switch to TextureView + software-preferred video decoding on stall/compat mode.
-        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this)
+        final boolean useSafeAudio = safeAudioModeForUrl || recoveryStage >= 2;
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this) {
+            @Override
+            protected androidx.media3.exoplayer.audio.AudioSink buildAudioSink(
+                    android.content.Context context,
+                    boolean enableFloatOutput,
+                    boolean enableAudioTrackPlaybackParams) {
+                androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider bufferProvider =
+                    new androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider.Builder()
+                        .setMinPcmBufferDurationUs(useSafeAudio ? 350_000 : 250_000)
+                        .setMaxPcmBufferDurationUs(1_000_000)
+                        .build();
+                DefaultAudioSink.Builder builder = new DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(!useSafeAudio && enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(new AudioProcessor[]{ new Normalize48kAudioProcessor() })
+                    .setAudioTrackBufferSizeProvider(bufferProvider);
+                if (useSafeAudio) {
+                    builder.setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES);
+                }
+                return builder.build();
+            }
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
-            .setMediaCodecSelector(buildMediaCodecSelector(compatMode));
+            .setMediaCodecSelector(buildMediaCodecSelector(compatMode, useSafeAudio));
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent("CanadianIPTV/0.4 AndroidTV")
             .setConnectTimeoutMs(20000)
@@ -9089,6 +9168,12 @@ public class MainActivity extends Activity {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build();
+        if (useSafeAudio) {
+            player.setTrackSelectionParameters(
+                player.getTrackSelectionParameters().buildUpon()
+                    .setMaxAudioChannelCount(2)
+                    .build());
+        }
         boolean autoFrameRate = prefs.getBoolean("auto_frame_rate", true);
         try {
             player.setVideoChangeFrameRateStrategy(
@@ -9861,6 +9946,36 @@ public class MainActivity extends Activity {
                         player.play();
                         return;
                     }
+                }
+                boolean audioFailure = isAudioTrackFailure(error);
+                if (audioFailure && (!safeAudioModeForUrl || (!isVod && liveAutoReconnectAttempts < 4))) {
+                    boolean firstSafeAudioSwitch = !safeAudioModeForUrl;
+                    safeAudioModeForUrl = true;
+                    if (!isVod) {
+                        liveAutoReconnectAttempts++;
+                        int nextStage = firstSafeAudioSwitch ? recoveryStage : Math.min(2, recoveryStage + 1);
+                        long backoffMs = firstSafeAudioSwitch ? 1800L
+                            : Math.max(1800L, Math.min(3500L, 900L * liveAutoReconnectAttempts));
+                        playbackLog("LIVE AUDIO-RECOVERY code=" + error.getErrorCodeName()
+                            + " attempt=" + liveAutoReconnectAttempts + " nextStage=" + nextStage);
+                        scheduleLiveReconnect(streamTitle, currentUrl, nextStage,
+                            firstSafeAudioSwitch
+                                ? "Switching to compatible stereo audio…"
+                                : "Audio interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…",
+                            backoffMs);
+                    } else {
+                        long errPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                        releaseActivePlayer();
+                        final long recoverySid = livePlaySessionId;
+                        playbackLog("VOD AUDIO-RECOVERY code=" + error.getErrorCodeName() + " pos=" + errPos);
+                        android.widget.Toast.makeText(MainActivity.this, "Switching to compatible stereo audio…", android.widget.Toast.LENGTH_SHORT).show();
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                            if (playerOpen && activePlayer == null && recoverySid == livePlaySessionId) {
+                                playStreamInternal(streamTitle, currentUrl, recoveryStage, errPos, true, expectedDurMs, true);
+                            }
+                        }, 1800L);
+                    }
+                    return;
                 }
                 if (!isVod && liveAutoReconnectAttempts < 4) {
                     liveAutoReconnectAttempts++;
