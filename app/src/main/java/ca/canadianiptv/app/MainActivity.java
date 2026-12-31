@@ -61,14 +61,24 @@ import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.source.BehindLiveWindowException;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
+import androidx.media3.extractor.ts.TsExtractor;
 import androidx.media3.ui.PlayerView;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -100,6 +110,7 @@ public class MainActivity extends Activity {
     }
 
     private void pausePlaybackForLifecycle(String reason) {
+        cancelPendingLiveReconnect();
         if (playerOpen && activePlayer != null && activePlayer.getPlayWhenReady()) {
             playerPausedByLifecycle = true;
             stopPlaybackWatchdog();
@@ -124,6 +135,10 @@ public class MainActivity extends Activity {
             activePlayer.play();
             if (playbackWatchdogStarter != null) playbackWatchdogStarter.run();
             playbackLog("LIFECYCLE resumed player");
+        } else if (playerOpen && activePlayer == null && liveReconnectRunnable == null
+                && !currentPlaybackIsVod && !lastPlayedPlaybackUrl.isEmpty()) {
+            playbackLog("LIFECYCLE reconnecting live channel cleared during pause");
+            playStreamInternal(lastPlayedPlaybackTitle, lastPlayedPlaybackUrl, 0, 0L, false, 0L, false, true);
         }
     }
 
@@ -212,6 +227,11 @@ public class MainActivity extends Activity {
     private Handler playbackWatchdogHandler;
     private Runnable playbackWatchdogRunnable;
     private Runnable playbackWatchdogStarter;
+    private Handler liveReconnectHandler;
+    private Runnable liveReconnectRunnable;
+    private int liveAutoReconnectAttempts = 0;
+    private String lastLiveReconnectUrl = "";
+    private long livePlaySessionId = 0L;
     private LinearLayout activeRoot;
     private LinearLayout navigationRail;
     private boolean navigationRailHidden = false;
@@ -8456,7 +8476,67 @@ public class MainActivity extends Activity {
         return view;
     }
 
+    private void cancelPendingLiveReconnect() {
+        if (liveReconnectHandler != null && liveReconnectRunnable != null) {
+            liveReconnectHandler.removeCallbacks(liveReconnectRunnable);
+        }
+        liveReconnectRunnable = null;
+    }
+
+    private boolean isHlsStreamUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.contains(".m3u8") || lower.contains("/hls/")) return true;
+        try {
+            String path = Uri.parse(url).getPath();
+            return path != null && path.toLowerCase(Locale.ROOT).endsWith(".m3u8");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean isBehindLiveWindowError(Throwable throwable) {
+        Throwable t = throwable;
+        for (int depth = 0; t != null && depth < 10; depth++) {
+            if (t instanceof BehindLiveWindowException) return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private boolean isDecoderOrSurfaceFailure(PlaybackException error) {
+        if (error == null) return false;
+        int code = error.errorCode;
+        return code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+            || code == PlaybackException.ERROR_CODE_DECODING_FAILED
+            || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+            || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+            || code == PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED
+            || code == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED
+            || code == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED;
+    }
+
+    private void scheduleLiveReconnect(String title, String url, int nextStage, String reasonToast, long delayMs) {
+        cancelPendingLiveReconnect();
+        final long sessionToken = ++livePlaySessionId;
+        releaseActivePlayer();
+        if (!playerOpen || isFinishing()) return;
+        if (reasonToast != null && !reasonToast.isEmpty()) {
+            Toast.makeText(MainActivity.this, reasonToast, Toast.LENGTH_SHORT).show();
+        }
+        if (liveReconnectHandler == null) liveReconnectHandler = new Handler(Looper.getMainLooper());
+        liveReconnectRunnable = () -> {
+            liveReconnectRunnable = null;
+            if (isFinishing() || !playerOpen || playerPausedByLifecycle || sessionToken != livePlaySessionId) {
+                return;
+            }
+            playStreamInternal(title, url, nextStage, 0L, false, 0L, false, true);
+        };
+        liveReconnectHandler.postDelayed(liveReconnectRunnable, delayMs);
+    }
+
     private void releaseActivePlayer() {
+        cancelPendingLiveReconnect();
         stopPlaybackWatchdog();
         stopPlayerOverlayAutoHide();
         stopStatsHudUpdater();
@@ -8506,6 +8586,7 @@ public class MainActivity extends Activity {
     }
 
     private void exitPlayerToTarget(String targetSection) {
+        livePlaySessionId++;
         playerOpen = false;
         releaseActivePlayer();
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
@@ -8890,13 +8971,21 @@ public class MainActivity extends Activity {
 
     private void playStreamInternal(String title, String url, int recoveryStage, long resumeSeekMs,
             final boolean isVod, final long expectedDurMs, boolean keepSeriesQueue) {
+        playStreamInternal(title, url, recoveryStage, resumeSeekMs, isVod, expectedDurMs, keepSeriesQueue, false);
+    }
+
+    private void playStreamInternal(String title, String url, int recoveryStage, long resumeSeekMs,
+            final boolean isVod, final long expectedDurMs, boolean keepSeriesQueue, boolean isReconnect) {
+        cancelPendingLiveReconnect();
+        final long sessionToken = ++livePlaySessionId;
         android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         boolean defaultCompatPref = prefs.getBoolean("default_compat_decoder", false);
         final boolean compatMode = recoveryStage >= 2 || (recoveryStage == 0 && defaultCompatPref);
         final String modeName = compatMode ? "compat(texture+sw)"
             : (recoveryStage == 1 ? "retry(surface+hw)" : "normal(surface+hw)");
         playbackLog("PLAY start title=" + title + " vod=" + isVod + " mode=" + modeName
-            + " seekMs=" + resumeSeekMs + " oldPlayerPresent=" + (activePlayer != null));
+            + " seekMs=" + resumeSeekMs + " reconnect=" + isReconnect
+            + " attempt=" + liveAutoReconnectAttempts + " oldPlayerPresent=" + (activePlayer != null));
         releaseActivePlayer();
         currentPlaybackIsVod = isVod;
         currentVodExpectedDurMs = expectedDurMs;
@@ -8908,6 +8997,10 @@ public class MainActivity extends Activity {
         }
         final String streamTitle = title == null ? "" : title;
         final String currentUrl = url == null ? "" : url;
+        if (!isReconnect && (recoveryStage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
+            liveAutoReconnectAttempts = 0;
+        }
+        lastLiveReconnectUrl = currentUrl;
         lastPlayedPlaybackTitle = streamTitle;
         lastPlayedPlaybackUrl = currentUrl;
         if (isVod) {
@@ -8922,7 +9015,7 @@ public class MainActivity extends Activity {
                 .putString("last_played_name", lastPlayedChannelName)
                 .putString("last_played_url", currentUrl)
                 .apply();
-            if (recoveryStage == 0) recordRecentChannel(lastPlayedChannelName, currentUrl);
+            if (recoveryStage == 0 && !isReconnect) recordRecentChannel(lastPlayedChannelName, currentUrl);
         }
 
         // Keep hardware acceleration as the normal path unless user opted into Compatibility,
@@ -8932,14 +9025,58 @@ public class MainActivity extends Activity {
             .setMediaCodecSelector(buildMediaCodecSelector(compatMode));
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent("CanadianIPTV/0.4 AndroidTV")
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
-            .setAllowCrossProtocolRedirects(true);
-        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(this)
-            .setDataSourceFactory(httpDataSourceFactory);
-        androidx.media3.exoplayer.DefaultLoadControl loadControl =
-            new androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setConnectTimeoutMs(20000)
+            .setReadTimeoutMs(20000)
+            .setAllowCrossProtocolRedirects(true)
+            .setKeepPostFor302Redirects(true);
+        final int tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
+            | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            | DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS;
+        DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
+            .setTsExtractorMode(TsExtractor.MODE_MULTI_PMT)
+            .setTsExtractorFlags(tsFlags)
+            .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024);
+        LoadErrorHandlingPolicy liveAwareErrorPolicy = new DefaultLoadErrorHandlingPolicy() {
+            @Override public int getMinimumLoadableRetryCount(int dataType) {
+                if (!isVod && dataType == C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE) {
+                    // Prevent ProgressiveMediaPeriod from silently re-fetching byte 0 (Xtream
+                    // pre-buffer loop) on mid-stream disconnect; reconnect cleanly instead.
+                    return 0;
+                }
+                return super.getMinimumLoadableRetryCount(dataType);
+            }
+
+            @Override public long getRetryDelayMsFor(LoadErrorInfo loadErrorInfo) {
+                if (!isVod) {
+                    if (isBehindLiveWindowError(loadErrorInfo.exception)) {
+                        return C.TIME_UNSET;
+                    }
+                    if (loadErrorInfo.mediaLoadData != null
+                            && loadErrorInfo.mediaLoadData.dataType == C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE) {
+                        return C.TIME_UNSET;
+                    }
+                    if (loadErrorInfo.exception instanceof HttpDataSource.InvalidResponseCodeException) {
+                        int code = ((HttpDataSource.InvalidResponseCodeException) loadErrorInfo.exception).responseCode;
+                        if (code == 404 || code == 410) {
+                            return C.TIME_UNSET;
+                        }
+                    }
+                    return loadErrorInfo.errorCount <= 3
+                        ? Math.min(1500L, Math.max(300L, (loadErrorInfo.errorCount - 1) * 500L))
+                        : C.TIME_UNSET;
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo);
+            }
+        };
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(httpDataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(liveAwareErrorPolicy);
+        androidx.media3.exoplayer.DefaultLoadControl loadControl = isVod
+            ? new androidx.media3.exoplayer.DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15000, 60000, 2500, 10000)
+                .build()
+            : new androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(6000, 20000, 1500, 3500)
+                .setPrioritizeTimeOverSizeThresholds(true)
                 .build();
         AudioAttributes audioAttributes = new AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -9465,9 +9602,12 @@ public class MainActivity extends Activity {
             }
         });
 
+        final int[] liveEdgeJumpCount = {0};
+        final long[] firstLiveEdgeJumpAt = {0L};
+
         // Monitor rendered video frames (DecoderCounters + frame-release callbacks) rather
         // than only player.getCurrentPosition(), which follows the audio clock and misses
-        // video-only freezes.
+        // video-only freezes, backward position loops, and prolonged buffering stalls.
         playbackWatchdogStarter = () -> {
             stopPlaybackWatchdog();
             if (activePlayer != player || !playerOpen) return;
@@ -9479,6 +9619,10 @@ public class MainActivity extends Activity {
             final long[] lastPosition = {player.getCurrentPosition()};
             final long[] lastVideoProgressAt = {startNow};
             final long[] lastAudioProgressAt = {startNow};
+            final long[] bufferingSince = {0L};
+            final long[] readyPlayingSince = {0L};
+            final int[] backwardLoopCount = {0};
+            final long[] firstLoopAt = {0L};
             final int[] heartbeatRendered = {lastRenderedBuffers[0]};
             final int[] heartbeatDropped = {initialCounters == null ? 0 : initialCounters.droppedBufferCount};
             final long[] heartbeatPosition = {lastPosition[0]};
@@ -9503,16 +9647,52 @@ public class MainActivity extends Activity {
                     long cbCount = callbackFrameCount.get();
 
                     if (state == Player.STATE_READY && isPlaying) {
+                        bufferingSince[0] = 0L;
+                        if (readyPlayingSince[0] == 0L) {
+                            readyPlayingSince[0] = now;
+                        } else if (!isVod && now - readyPlayingSince[0] >= 45_000L && liveAutoReconnectAttempts > 0) {
+                            liveAutoReconnectAttempts = 0;
+                            backwardLoopCount[0] = 0;
+                            playbackLog("LIVE healthy for 45s — reset reconnect counter");
+                        }
                         if (rendered > lastRenderedBuffers[0] || cbCount > lastCallbackCount[0]) {
                             lastRenderedBuffers[0] = rendered;
                             lastCallbackCount[0] = cbCount;
                             lastVideoProgressAt[0] = now;
                         }
-                        if (pos > lastPosition[0]) {
+                        if (!isVod && !player.isCurrentMediaItemSeekable() && pos >= 0L && pos < lastPosition[0] - 1500L) {
+                            if (firstLoopAt[0] == 0L || now - firstLoopAt[0] > 60_000L) {
+                                firstLoopAt[0] = now;
+                                backwardLoopCount[0] = 1;
+                            } else {
+                                backwardLoopCount[0]++;
+                            }
+                            lastPosition[0] = pos;
+                            playbackLog("WATCHDOG LOOP_DETECTED backward jump pos=" + pos + " loops=" + backwardLoopCount[0]);
+                            if (backwardLoopCount[0] >= 2 && liveAutoReconnectAttempts < 4) {
+                                liveAutoReconnectAttempts++;
+                                scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
+                                    "Stream looping — reconnecting to live edge…", 500L);
+                                return;
+                            }
+                        } else if (pos > lastPosition[0]) {
                             lastPosition[0] = pos;
                             lastAudioProgressAt[0] = now;
                         }
                     } else {
+                        readyPlayingSince[0] = 0L;
+                        if (state == Player.STATE_BUFFERING) {
+                            if (bufferingSince[0] == 0L) bufferingSince[0] = now;
+                            if (!isVod && now - bufferingSince[0] >= 20_000L && liveAutoReconnectAttempts < 4) {
+                                liveAutoReconnectAttempts++;
+                                playbackLog("WATCHDOG BUFFERING_STALL 20s — reconnecting attempt=" + liveAutoReconnectAttempts);
+                                scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
+                                    "Stream buffering stalled — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
+                                return;
+                            }
+                        } else {
+                            bufferingSince[0] = 0L;
+                        }
                         lastRenderedBuffers[0] = rendered;
                         lastCallbackCount[0] = cbCount;
                         lastPosition[0] = pos;
@@ -9585,7 +9765,7 @@ public class MainActivity extends Activity {
                                     : "Video stalled — switching to compatibility mode…",
                                 Toast.LENGTH_SHORT).show();
                             long curPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, pos) : 0L;
-                            playStreamInternal(streamTitle, currentUrl, nextStage, curPos, isVod, expectedDurMs, true);
+                            playStreamInternal(streamTitle, currentUrl, nextStage, curPos, isVod, expectedDurMs, true, true);
                             return;
                         } else {
                             long curPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, pos) : 0L;
@@ -9622,6 +9802,13 @@ public class MainActivity extends Activity {
                     if (statsHud.getVisibility() == View.VISIBLE) updateStatsHud.run();
                 } else if (state == Player.STATE_ENDED) {
                     if (activePlayer != player || currentPlaybackCompleted) return;
+                    if (!isVod && liveAutoReconnectAttempts < 6) {
+                        liveAutoReconnectAttempts++;
+                        playbackLog("LIVE STREAM ENDED (program/segment boundary) — reconnecting attempt=" + liveAutoReconnectAttempts);
+                        scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
+                            "Stream transition — reconnecting live channel…", 650L);
+                        return;
+                    }
                     long curPos = Math.max(0L, player.getCurrentPosition());
                     long rawDur = player.getDuration();
                     long dur = Math.max(rawDur != C.TIME_UNSET ? rawDur : 0L, Math.max(curPos, expectedDurMs));
@@ -9657,10 +9844,36 @@ public class MainActivity extends Activity {
 
             @Override public void onPlayerError(PlaybackException error) {
                 playbackLog("PLAYER error code=" + error.getErrorCodeName() + " message=" + error.getMessage() + " mode=" + modeName);
-                // A renderer error can leave the audio renderer running. Tear down
-                // this failed player before showing the dialog so audio cannot
-                // continue behind the error screen.
                 if (activePlayer != player) return;
+                if (!isVod && (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+                        || isBehindLiveWindowError(error) || isBehindLiveWindowError(error.getCause()))) {
+                    long now = SystemClock.elapsedRealtime();
+                    if (firstLiveEdgeJumpAt[0] == 0L || now - firstLiveEdgeJumpAt[0] > 60_000L) {
+                        firstLiveEdgeJumpAt[0] = now;
+                        liveEdgeJumpCount[0] = 1;
+                    } else {
+                        liveEdgeJumpCount[0]++;
+                    }
+                    if (liveEdgeJumpCount[0] <= 3) {
+                        playbackLog("LIVE RECOVERY seekToDefaultPosition after BEHIND_LIVE_WINDOW count=" + liveEdgeJumpCount[0]);
+                        player.seekToDefaultPosition();
+                        player.prepare();
+                        player.play();
+                        return;
+                    }
+                }
+                if (!isVod && liveAutoReconnectAttempts < 4) {
+                    liveAutoReconnectAttempts++;
+                    boolean decoderFailure = isDecoderOrSurfaceFailure(error);
+                    int nextStage = decoderFailure ? Math.min(2, recoveryStage + 1) : recoveryStage;
+                    long backoffMs = Math.min(3500L, 700L * liveAutoReconnectAttempts);
+                    playbackLog("LIVE AUTO-RECONNECT code=" + error.getErrorCodeName()
+                        + " attempt=" + liveAutoReconnectAttempts + " nextStage=" + nextStage);
+                    scheduleLiveReconnect(streamTitle, currentUrl, nextStage,
+                        "Stream interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…", backoffMs);
+                    return;
+                }
+                // Tear down the failed player before showing the error dialog so audio cannot continue behind it.
                 if (!currentUrl.isEmpty()) streamHealth.put(currentUrl, -1);
                 long errPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, player.getCurrentPosition()) : 0L;
                 releaseActivePlayer();
@@ -9681,10 +9894,22 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (resumeSeekMs > 0L) {
-            player.setMediaItem(MediaItem.fromUri(Uri.parse(currentUrl)), resumeSeekMs);
+        Uri mediaUri = Uri.parse(currentUrl);
+        MediaItem.Builder mib = new MediaItem.Builder().setUri(mediaUri);
+        boolean useHls = isHlsStreamUrl(currentUrl);
+        if (useHls) mib.setMimeType(MimeTypes.APPLICATION_M3U8);
+        MediaItem mediaItem = mib.build();
+        if (!isVod && useHls && resumeSeekMs <= 0L) {
+            MediaSource hlsSource = new HlsMediaSource.Factory(httpDataSourceFactory)
+                .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true))
+                .setLoadErrorHandlingPolicy(liveAwareErrorPolicy)
+                .setTimestampAdjusterInitializationTimeoutMs(15_000L)
+                .createMediaSource(mediaItem);
+            player.setMediaSource(hlsSource);
+        } else if (resumeSeekMs > 0L) {
+            player.setMediaItem(mediaItem, resumeSeekMs);
         } else {
-            player.setMediaItem(MediaItem.fromUri(Uri.parse(currentUrl)));
+            player.setMediaItem(mediaItem);
         }
         player.prepare();
         player.play();
