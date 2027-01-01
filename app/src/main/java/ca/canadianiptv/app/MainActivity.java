@@ -77,6 +77,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.BehindLiveWindowException;
@@ -112,11 +113,19 @@ public class MainActivity extends Activity {
     private static final long VIDEO_STALL_TIMEOUT_MS = 15000L;
     private static final long VIDEO_STARTUP_TIMEOUT_MS = 25000L;
     private static final int HEARTBEAT_EVERY_TICKS = 5;
-    private static final int MAX_LIVE_RECONNECTS_PER_SESSION = 16;
-    private static final long HEALTHY_PLAYBACK_RESET_MS = 300_000L;
+    private static final int MAX_LIVE_RECONNECTS_PER_SESSION = 24;
+    private static final long HEALTHY_PLAYBACK_RESET_MS = 45_000L;
+    private static final long SESSION_RECONNECT_RESET_MS = 300_000L;
 
     private void playbackLog(String message) {
         Log.i(PLAYBACK_TAG, message);
+        String ts = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(new java.util.Date());
+        synchronized (recentPlaybackLogs) {
+            recentPlaybackLogs.addLast("[" + ts + "] " + message);
+            while (recentPlaybackLogs.size() > 45) {
+                recentPlaybackLogs.removeFirst();
+            }
+        }
     }
 
     private void pausePlaybackForLifecycle(String reason) {
@@ -326,6 +335,9 @@ public class MainActivity extends Activity {
     private boolean safeAudioModeForUrl = false;
     private int audioRecoveryAttemptsForUrl = 0;
     private volatile String lastAudioTrackDiag = "";
+    private final java.util.Set<String> hlsDisableChunklessUrls =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final java.util.ArrayDeque<String> recentPlaybackLogs = new java.util.ArrayDeque<>();
     private LinearLayout activeRoot;
     private LinearLayout navigationRail;
     private boolean navigationRailHidden = false;
@@ -877,12 +889,32 @@ public class MainActivity extends Activity {
 
             rows.add(new String[]{"H", "PLAYBACK & DECODER", ""});
             actions.add(null);
-            rows.add(new String[]{"I", "Default Live Stream Format", "Use MPEG-TS (.ts) or HLS (.m3u8) for Xtream live TV", "m3u8".equals(liveFmt) ? "HLS (.m3u8)" : "MPEG-TS (.ts)"});
+            rows.add(new String[]{"I", "Default Live Stream Format", "Applies to Xtream live TV (.ts or HLS .m3u8)", "m3u8".equals(liveFmt) ? "HLS (.m3u8)" : "MPEG-TS (.ts)"});
             actions.add(() -> {
                 String next = "m3u8".equals(liveFmt) ? "ts" : "m3u8";
-                prefs.edit().putString("live_output_format", next).apply();
-                providerChannelCache = null;
+                prefs.edit().putString("live_output_format", next)
+                    .putLong("live_catalog_saved_at", 0L).apply();
+                for (PlaylistStore.PlaylistSource s : playlists) {
+                    if (s != null && s.isXtream()) s.outputFormat = next;
+                }
+                syncActiveCredentialsFromPlaylists(prefs, true);
+                invalidateRuntimeCatalogCaches();
+                Toast.makeText(this, "Live TV format set to " + ("m3u8".equals(next) ? "HLS (.m3u8)" : "MPEG-TS (.ts)"), Toast.LENGTH_SHORT).show();
                 renderSettingsScreen();
+            });
+            String streamUaKey = prefs.getString("stream_user_agent", "default");
+            String streamUaLabel = "vlc".equals(streamUaKey) ? "VLC/3.0"
+                : ("tivimate".equals(streamUaKey) ? "TiviMate"
+                : ("exoplayer".equals(streamUaKey) ? "Media3" : "Default"));
+            rows.add(new String[]{"I", "Stream User-Agent", "Try VLC or TiviMate if your provider throttles custom User-Agents", streamUaLabel});
+            actions.add(() -> {
+                String[] opts = {"Default (CanadianIPTV)", "VLC Media Player (VLC/3.0.21)", "TiviMate Compatible", "AndroidX Media3 Default"};
+                String[] vals = {"default", "vlc", "tivimate", "exoplayer"};
+                int cur = "vlc".equals(streamUaKey) ? 1 : ("tivimate".equals(streamUaKey) ? 2 : ("exoplayer".equals(streamUaKey) ? 3 : 0));
+                ThemeDialogs.showMenu(this, "🌐", "Stream User-Agent", opts, cur, idx -> {
+                    prefs.edit().putString("stream_user_agent", vals[idx]).apply();
+                    renderSettingsScreen();
+                }, "CANCEL");
             });
             rows.add(new String[]{"I", "Default Video Decoder", "Choose hardware-first or TextureView compatibility mode", forceCompat ? "Compat (SW)" : "Auto (Hardware)"});
             actions.add(() -> {
@@ -905,6 +937,8 @@ public class MainActivity extends Activity {
                     renderSettingsScreen();
                 }, "CANCEL");
             });
+            rows.add(new String[]{"I", "Recent Playback Log", "Inspect recent disconnect reasons, HTTP codes & decoder events", "VIEW LOG"});
+            actions.add(this::showPlaybackDiagnosticsDialog);
 
             String subPrefLang = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
             int subTextSp = prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24);
@@ -8834,6 +8868,92 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private boolean isSampleQueueMappingError(Throwable throwable) {
+        Throwable t = throwable;
+        for (int depth = 0; t != null && depth < 10; depth++) {
+            if (t instanceof SampleQueueMappingException) return true;
+            String m = t.getMessage();
+            if (m != null && (m.contains("SampleQueueMappingException") || m.contains("Unable to bind a sample queue"))) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private String summarizePlaybackErrorReason(PlaybackException error) {
+        if (error == null) return "Playback error";
+        if (isSampleQueueMappingError(error)) return "HLS track map";
+        if (isBehindLiveWindowError(error)) return "Live edge";
+        Throwable t = error;
+        for (int depth = 0; t != null && depth < 6; depth++) {
+            if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                return "HTTP " + ((HttpDataSource.InvalidResponseCodeException) t).responseCode;
+            }
+            if (t instanceof java.net.UnknownHostException) return "DNS failed";
+            if (t instanceof java.net.SocketTimeoutException) return "Timeout";
+            if (t instanceof java.net.ConnectException) return "Connect failed";
+            if (t instanceof javax.net.ssl.SSLException) return "TLS error";
+            if (t instanceof java.io.EOFException || t instanceof java.net.SocketException) return "Connection reset";
+            t = t.getCause();
+        }
+        if (isDecoderOrSurfaceFailure(error)) return "Decoder";
+        if (isAudioTrackFailure(error)) return "Audio init";
+        int code = error.errorCode;
+        if (code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) return "Timeout";
+        if (code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED) return "Network failed";
+        if (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return "HTTP error";
+        if (code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND) return "Not found";
+        if (code == PlaybackException.ERROR_CODE_IO_NO_PERMISSION) return "Denied";
+        if (code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED) return "IO error";
+        if (code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                || code == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED) return "Stream parse";
+        return "Playback error";
+    }
+
+    private long computeLiveReconnectBackoffMs(boolean isHls, String reasonTag, int attempt) {
+        int n = Math.max(1, attempt);
+        boolean socketOrHttpLimit = !isHls
+            || (reasonTag != null && (reasonTag.startsWith("HTTP ") || "Connection reset".equals(reasonTag)));
+        if (socketOrHttpLimit) {
+            // Give 1-connection Xtream servers enough time (~1.8s+) to reap the interrupted socket.
+            return Math.min(6000L, 1800L + 1200L * (n - 1));
+        }
+        return Math.min(4000L, 900L * n);
+    }
+
+    private String resolveStreamUserAgent(android.content.SharedPreferences prefs) {
+        String key = prefs == null ? "default" : prefs.getString("stream_user_agent", "default");
+        if ("vlc".equals(key)) return "VLC/3.0.21 LibVLC/3.0.21";
+        if ("tivimate".equals(key)) return "TiviMate/5.1.0";
+        if ("exoplayer".equals(key)) return "AndroidXMedia3/1.6.1";
+        return "CanadianIPTV/0.4 AndroidTV";
+    }
+
+    private void showPlaybackDiagnosticsDialog() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (recentPlaybackLogs) {
+            if (recentPlaybackLogs.isEmpty()) {
+                sb.append("No playback events recorded yet in this session.\n\nPlay a Live TV channel first, then check back here after a reconnect or error to inspect the exact HTTP code, timeout, or decoder event.");
+            } else {
+                int idx = 0;
+                int skip = Math.max(0, recentPlaybackLogs.size() - 25);
+                for (String line : recentPlaybackLogs) {
+                    if (idx++ < skip) continue;
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(line);
+                }
+            }
+        }
+        ThemeDialogs.showMessage(this, "📊", "Recent Playback Log", sb.toString(),
+            "CLOSE", null,
+            "CLEAR LOG", () -> {
+                synchronized (recentPlaybackLogs) { recentPlaybackLogs.clear(); }
+                Toast.makeText(this, "Playback log cleared", Toast.LENGTH_SHORT).show();
+            },
+            null, null);
+    }
+
     private boolean isAudioTrackFailure(PlaybackException error) {
         if (error == null) return false;
         int code = error.errorCode;
@@ -10216,12 +10336,24 @@ public class MainActivity extends Activity {
             boolean isHls = currentUrl.equals(m3u8Url);
             labels.add("📺  Live Format: MPEG-TS (.ts)" + (!isHls ? " [Active]" : ""));
             actions.add(() -> {
-                prefs.edit().putString("live_output_format", "ts").apply();
+                prefs.edit().putString("live_output_format", "ts")
+                    .putLong("live_catalog_saved_at", 0L).apply();
+                for (PlaylistStore.PlaylistSource s : playlists) {
+                    if (s != null && s.isXtream()) s.outputFormat = "ts";
+                }
+                syncActiveCredentialsFromPlaylists(prefs, true);
+                invalidateRuntimeCatalogCaches();
                 if (!currentUrl.equals(tsUrl)) playStreamInternal(title, tsUrl, recoveryStage, 0L, false, 0L, false);
             });
             labels.add("📺  Live Format: HLS (.m3u8)" + (isHls ? " [Active]" : ""));
             actions.add(() -> {
-                prefs.edit().putString("live_output_format", "m3u8").apply();
+                prefs.edit().putString("live_output_format", "m3u8")
+                    .putLong("live_catalog_saved_at", 0L).apply();
+                for (PlaylistStore.PlaylistSource s : playlists) {
+                    if (s != null && s.isXtream()) s.outputFormat = "m3u8";
+                }
+                syncActiveCredentialsFromPlaylists(prefs, true);
+                invalidateRuntimeCatalogCaches();
                 if (!currentUrl.equals(m3u8Url)) playStreamInternal(title, m3u8Url, recoveryStage, 0L, false, 0L, false);
             });
         }
@@ -10421,9 +10553,9 @@ public class MainActivity extends Activity {
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(buildMediaCodecSelector(compatMode, useSafeAudio));
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
-            .setUserAgent("CanadianIPTV/0.4 AndroidTV")
-            .setConnectTimeoutMs(20000)
-            .setReadTimeoutMs(20000)
+            .setUserAgent(resolveStreamUserAgent(prefs))
+            .setConnectTimeoutMs(isVod ? 20000 : 12000)
+            .setReadTimeoutMs(isVod ? 20000 : 12000)
             .setAllowCrossProtocolRedirects(true)
             .setKeepPostFor302Redirects(true);
         final int tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
@@ -11111,10 +11243,17 @@ public class MainActivity extends Activity {
                         bufferingSince[0] = 0L;
                         if (readyPlayingSince[0] == 0L) {
                             readyPlayingSince[0] = now;
-                        } else if (!isVod && now - readyPlayingSince[0] >= HEALTHY_PLAYBACK_RESET_MS && liveAutoReconnectAttempts > 0) {
-                            liveAutoReconnectAttempts = 0;
-                            backwardLoopCount[0] = 0;
-                            playbackLog("LIVE healthy for 5m — reset reconnect counter");
+                        } else if (!isVod) {
+                            long healthyMs = now - readyPlayingSince[0];
+                            if (healthyMs >= HEALTHY_PLAYBACK_RESET_MS && liveAutoReconnectAttempts > 0) {
+                                liveAutoReconnectAttempts = 0;
+                                backwardLoopCount[0] = 0;
+                                playbackLog("LIVE healthy for 45s — reset reconnect counter");
+                            }
+                            if (healthyMs >= SESSION_RECONNECT_RESET_MS && liveSessionReconnectTotal > 0) {
+                                liveSessionReconnectTotal = 0;
+                                playbackLog("LIVE healthy for 5m — reset session reconnect total");
+                            }
                         }
                         if (rendered > lastRenderedBuffers[0] || cbCount > lastCallbackCount[0]) {
                             lastRenderedBuffers[0] = rendered;
@@ -11347,7 +11486,8 @@ public class MainActivity extends Activity {
 
             @Override public void onPlayerError(PlaybackException error) {
                 String fullDetail = buildPlaybackErrorDetail(error);
-                playbackLog("PLAYER error code=" + error.getErrorCodeName() + " mode=" + modeName + " detail=" + fullDetail);
+                String reasonTag = summarizePlaybackErrorReason(error);
+                playbackLog("PLAYER error code=" + error.getErrorCodeName() + " reason=" + reasonTag + " mode=" + modeName + " detail=" + fullDetail);
                 if (activePlayer != player || sessionToken != livePlaySessionId) return;
                 if (!isVod && (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                         || isBehindLiveWindowError(error) || isBehindLiveWindowError(error.getCause()))) {
@@ -11365,6 +11505,25 @@ public class MainActivity extends Activity {
                         player.play();
                         return;
                     }
+                }
+                if (isSampleQueueMappingError(error) && hlsDisableChunklessUrls.add(currentUrl)) {
+                    playbackLog("HLS SAMPLE_QUEUE_MAPPING fallback disabling chunkless prep url=" + currentUrl);
+                    if (!isVod) {
+                        scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
+                            "Switching HLS stream to safe track mode…", 350L);
+                    } else {
+                        long errPos = player.isCurrentMediaItemSeekable() ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                        releaseActivePlayer();
+                        final long recoverySid = livePlaySessionId;
+                        Toast.makeText(MainActivity.this,
+                            "Switching HLS stream to safe track mode…", Toast.LENGTH_SHORT).show();
+                        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                            if (playerOpen && activePlayer == null && activeNativeMediaPlayer == null && recoverySid == livePlaySessionId) {
+                                playStreamInternal(streamTitle, currentUrl, recoveryStage, errPos, true, expectedDurMs, true, true);
+                            }
+                        }, 350L);
+                    }
+                    return;
                 }
                 boolean audioFailure = isAudioTrackFailure(error);
                 if (audioFailure && audioRecoveryAttemptsForUrl < 2) {
@@ -11416,11 +11575,14 @@ public class MainActivity extends Activity {
                     liveSessionReconnectTotal++;
                     boolean decoderFailure = isDecoderOrSurfaceFailure(error);
                     int nextStage = decoderFailure ? Math.min(2, recoveryStage + 1) : recoveryStage;
-                    long backoffMs = Math.min(3500L, 700L * liveAutoReconnectAttempts);
+                    boolean currentlyHls = isHlsStreamUrl(currentUrl) || hlsDisableChunklessUrls.contains(currentUrl);
+                    long backoffMs = computeLiveReconnectBackoffMs(currentlyHls, reasonTag, liveAutoReconnectAttempts);
                     playbackLog("LIVE AUTO-RECONNECT code=" + error.getErrorCodeName()
-                        + " attempt=" + liveAutoReconnectAttempts + " nextStage=" + nextStage);
+                        + " reason=" + reasonTag
+                        + " attempt=" + liveAutoReconnectAttempts + " nextStage=" + nextStage
+                        + " backoffMs=" + backoffMs);
                     scheduleLiveReconnect(streamTitle, currentUrl, nextStage,
-                        "Stream interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…", backoffMs);
+                        "Stream interrupted (" + reasonTag + ") — reconnecting (" + liveAutoReconnectAttempts + "/4)…", backoffMs);
                     return;
                 }
                 // Tear down the failed player before showing the error dialog so audio cannot continue behind it.
@@ -11429,22 +11591,28 @@ public class MainActivity extends Activity {
                 releaseActivePlayer();
 
                 String message = (isVod ? "Title: " : "Channel: ") + streamTitle
-                    + "\nError: " + error.getErrorCodeName()
+                    + "\nError: " + error.getErrorCodeName() + " (" + reasonTag + ")"
                     + "\nMode: " + modeName
                     + "\n\n" + fullDetail;
+                String hlsAltUrl = !isVod ? PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8") : currentUrl;
+                boolean canTryHlsAlt = !isVod && !audioFailure && hlsAltUrl != null && !hlsAltUrl.equals(currentUrl);
+                String neutralLabel = audioFailure ? "NATIVE PLAYER"
+                    : (canTryHlsAlt ? "TRY HLS (.M3U8)" : (compatMode ? null : "COMPAT MODE"));
+                Runnable neutralAction = audioFailure
+                    ? () -> playWithNativeMediaPlayer(streamTitle, currentUrl, errPos, isVod, expectedDurMs, false)
+                    : (canTryHlsAlt
+                        ? () -> playStreamInternal(streamTitle, hlsAltUrl, recoveryStage, 0L, false, 0L, false)
+                        : (compatMode ? null : () -> {
+                            audioRecoveryAttemptsForUrl = 0;
+                            playStreamInternal(streamTitle, currentUrl, 2, errPos, isVod, expectedDurMs, true);
+                        }));
                 Dialog errDlg = ThemeDialogs.showMessage(MainActivity.this, "⚠", "Playback issue", message,
                     "RETRY", () -> {
                         audioRecoveryAttemptsForUrl = 0;
                         safeAudioModeForUrl = false;
                         playStreamInternal(streamTitle, currentUrl, 1, errPos, isVod, expectedDurMs, true);
                     },
-                    audioFailure ? "NATIVE PLAYER" : (compatMode ? null : "COMPAT MODE"),
-                    audioFailure
-                        ? () -> playWithNativeMediaPlayer(streamTitle, currentUrl, errPos, isVod, expectedDurMs, false)
-                        : (compatMode ? null : () -> {
-                            audioRecoveryAttemptsForUrl = 0;
-                            playStreamInternal(streamTitle, currentUrl, 2, errPos, isVod, expectedDurMs, true);
-                        }),
+                    neutralLabel, neutralAction,
                     isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
                 errDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
             }
@@ -11455,7 +11623,8 @@ public class MainActivity extends Activity {
         Uri mediaUri = Uri.parse(currentUrl);
         MediaItem.Builder mib = new MediaItem.Builder().setUri(mediaUri);
         boolean useHls = isHlsStreamUrl(currentUrl);
-        if (useHls) mib.setMimeType(MimeTypes.APPLICATION_M3U8);
+        boolean disableChunkless = hlsDisableChunklessUrls.contains(currentUrl);
+        if (useHls || disableChunkless) mib.setMimeType(MimeTypes.APPLICATION_M3U8);
         MediaItem.SubtitleConfiguration extSubCfg =
             (activeExternalSub != null && currentUrl.equals(activeExternalSubUrl))
                 ? activeExternalSub.toSubtitleConfiguration()
@@ -11465,13 +11634,22 @@ public class MainActivity extends Activity {
             pendingSelectExternalSub = true;
         }
         MediaItem mediaItem = mib.build();
-        if (!isVod && useHls && resumeSeekMs <= 0L && extSubCfg == null) {
-            MediaSource hlsSource = new HlsMediaSource.Factory(httpDataSourceFactory)
-                .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true))
+        if ((useHls || disableChunkless) && extSubCfg == null) {
+            HlsMediaSource.Factory hlsFactory = new HlsMediaSource.Factory(httpDataSourceFactory)
                 .setLoadErrorHandlingPolicy(liveAwareErrorPolicy)
-                .setTimestampAdjusterInitializationTimeoutMs(15_000L)
-                .createMediaSource(mediaItem);
-            player.setMediaSource(hlsSource);
+                .setTimestampAdjusterInitializationTimeoutMs(15_000L);
+            if (disableChunkless) {
+                hlsFactory.setAllowChunklessPreparation(false)
+                    .setExtractorFactory(new DefaultHlsExtractorFactory());
+            } else {
+                hlsFactory.setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true));
+            }
+            MediaSource hlsSource = hlsFactory.createMediaSource(mediaItem);
+            if (resumeSeekMs > 0L) {
+                player.setMediaSource(hlsSource, resumeSeekMs);
+            } else {
+                player.setMediaSource(hlsSource);
+            }
         } else if (resumeSeekMs > 0L) {
             player.setMediaItem(mediaItem, resumeSeekMs);
         } else {
