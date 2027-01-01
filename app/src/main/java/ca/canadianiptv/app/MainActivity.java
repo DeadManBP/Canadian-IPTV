@@ -122,7 +122,7 @@ public class MainActivity extends Activity {
         String ts = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(new java.util.Date());
         synchronized (recentPlaybackLogs) {
             recentPlaybackLogs.addLast("[" + ts + "] " + message);
-            while (recentPlaybackLogs.size() > 45) {
+            while (recentPlaybackLogs.size() > 60) {
                 recentPlaybackLogs.removeFirst();
             }
         }
@@ -4884,6 +4884,13 @@ public class MainActivity extends Activity {
                     if (langHint.isEmpty() && "iptvorg_eng".equals(srcId)) {
                         langHint = "English";
                     }
+                    if (isWebPageStreamUrl(name, line)) {
+                        name = null;
+                        group = "";
+                        logo = "";
+                        lang = "";
+                        continue;
+                    }
                     // [0]=name, [1]=sourceLabel, [2]=streamUrl, [3]=logo, [4]=catId, [5]=catDisplay, [6]=langHint
                     parsed.add(new String[]{name, displaySource, line, logo, targetCatId, catDisplay, langHint});
                     name = null;
@@ -4894,6 +4901,14 @@ public class MainActivity extends Activity {
             }
         }
         return parsed;
+    }
+
+    private static boolean isWebPageStreamUrl(String name, String url) {
+        if (name != null && name.contains("Ⓨ")) return true;
+        if (url == null) return false;
+        String low = url.toLowerCase(Locale.ROOT);
+        return low.contains("youtube.com/") || low.contains("youtu.be/")
+            || low.contains("twitch.tv/") || low.contains("dailymotion.com/");
     }
 
     private ArrayList<String[]> parseFreeTvMarkdownSource(String srcId, String srcName,
@@ -4923,7 +4938,7 @@ public class MainActivity extends Activity {
                 java.util.regex.Matcher lm = linkPat.matcher(cols[3]);
                 if (!lm.find()) continue;
                 String streamUrl = lm.group(1).trim();
-                if (streamUrl.isEmpty()) continue;
+                if (streamUrl.isEmpty() || isWebPageStreamUrl(chName, streamUrl)) continue;
                 String logo = "";
                 if (cols.length > 4) {
                     java.util.regex.Matcher im = logoPat.matcher(cols[4]);
@@ -8936,16 +8951,15 @@ public class MainActivity extends Activity {
             if (recentPlaybackLogs.isEmpty()) {
                 sb.append("No playback events recorded yet in this session.\n\nPlay a Live TV channel first, then check back here after a reconnect or error to inspect the exact HTTP code, timeout, or decoder event.");
             } else {
-                int idx = 0;
-                int skip = Math.max(0, recentPlaybackLogs.size() - 25);
-                for (String line : recentPlaybackLogs) {
-                    if (idx++ < skip) continue;
+                ArrayList<String> snap = new ArrayList<>(recentPlaybackLogs);
+                int shown = 0;
+                for (int i = snap.size() - 1; i >= 0 && shown < 30; i--, shown++) {
                     if (sb.length() > 0) sb.append("\n");
-                    sb.append(line);
+                    sb.append(snap.get(i));
                 }
             }
         }
-        ThemeDialogs.showMessage(this, "📊", "Recent Playback Log", sb.toString(),
+        ThemeDialogs.showMessage(this, "📊", "Recent Playback Log (Newest First)", sb.toString(),
             "CLOSE", null,
             "CLEAR LOG", () -> {
                 synchronized (recentPlaybackLogs) { recentPlaybackLogs.clear(); }
@@ -10491,7 +10505,8 @@ public class MainActivity extends Activity {
             ? 0
             : (audioRecoveryAttemptsForUrl == 1 ? (primaryRateHz == 48000 ? 44100 : 48000) : primaryRateHz);
         final String requestedProfileKey = compatMode + ":" + useSafeAudio + ":" + targetSampleRateHz + ":" + isVod;
-        playbackLog("PLAY start title=" + title + " vod=" + isVod + " mode=" + modeName
+        String fmtTag = (isHlsStreamUrl(currentUrl) || hlsDisableChunklessUrls.contains(currentUrl)) ? "HLS" : "TS";
+        playbackLog("PLAY start title=" + title + " vod=" + isVod + " fmt=" + fmtTag + " mode=" + modeName
             + " seekMs=" + resumeSeekMs + " reconnect=" + isReconnect
             + " attempt=" + liveAutoReconnectAttempts + " totalReconnects=" + liveSessionReconnectTotal
             + " reuseMatch=" + (persistentPlayer != null && requestedProfileKey.equals(persistentPlayerProfileKey)));
@@ -10562,9 +10577,9 @@ public class MainActivity extends Activity {
             | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             | DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS;
         DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
-            .setTsExtractorMode(TsExtractor.MODE_MULTI_PMT)
+            .setTsExtractorMode(TsExtractor.MODE_SINGLE_PMT)
             .setTsExtractorFlags(tsFlags)
-            .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024);
+            .setTsExtractorTimestampSearchBytes(isVod ? 2 * 1024 * 1024 : TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES);
         LoadErrorHandlingPolicy liveAwareErrorPolicy = new DefaultLoadErrorHandlingPolicy() {
             @Override public int getMinimumLoadableRetryCount(int dataType) {
                 if (!isVod && dataType == C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE) {
@@ -10577,6 +10592,13 @@ public class MainActivity extends Activity {
 
             @Override public long getRetryDelayMsFor(LoadErrorInfo loadErrorInfo) {
                 if (!isVod) {
+                    String errDesc = loadErrorInfo.exception == null ? "null"
+                        : (loadErrorInfo.exception.getClass().getSimpleName()
+                            + (loadErrorInfo.exception instanceof HttpDataSource.InvalidResponseCodeException
+                                ? (" HTTP " + ((HttpDataSource.InvalidResponseCodeException) loadErrorInfo.exception).responseCode)
+                                : ""));
+                    playbackLog("LOAD_ERROR dt=" + (loadErrorInfo.mediaLoadData != null ? loadErrorInfo.mediaLoadData.dataType : -1)
+                        + " cnt=" + loadErrorInfo.errorCount + " " + errDesc);
                     if (isBehindLiveWindowError(loadErrorInfo.exception)) {
                         return C.TIME_UNSET;
                     }
@@ -11296,9 +11318,18 @@ public class MainActivity extends Activity {
                                     && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                                 liveAutoReconnectAttempts++;
                                 liveSessionReconnectTotal++;
-                                playbackLog("WATCHDOG BUFFERING_STALL 20s — reconnecting attempt=" + liveAutoReconnectAttempts);
-                                scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
-                                    "Stream buffering stalled — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
+                                boolean noVideoYet = !hasSelectedVideoTrack(player) && pos <= 0L;
+                                String hlsAlt = (!isHlsStreamUrl(currentUrl) && liveAutoReconnectAttempts >= 2 && noVideoYet)
+                                    ? PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8") : currentUrl;
+                                if (hlsAlt != null && !hlsAlt.equals(currentUrl)) {
+                                    playbackLog("WATCHDOG BUFFERING_STALL 20s (no tracks) — switching stream to HLS");
+                                    scheduleLiveReconnect(streamTitle, hlsAlt, recoveryStage,
+                                        "No tracks on .ts — switching stream to HLS (.m3u8)…", 700L);
+                                } else {
+                                    playbackLog("WATCHDOG BUFFERING_STALL 20s — reconnecting attempt=" + liveAutoReconnectAttempts);
+                                    scheduleLiveReconnect(streamTitle, currentUrl, recoveryStage,
+                                        "Stream buffering stalled — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
+                                }
                                 return;
                             }
                         } else {
@@ -11505,6 +11536,24 @@ public class MainActivity extends Activity {
                         player.play();
                         return;
                     }
+                }
+                if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                        && isWebPageStreamUrl(streamTitle, currentUrl)) {
+                    releaseActivePlayer();
+                    Dialog webDlg = ThemeDialogs.showMessage(MainActivity.this, "▶", "YouTube / Web Stream",
+                        streamTitle + " links to a YouTube webpage rather than a direct IPTV stream.\n\nOpen it in YouTube instead?",
+                        "OPEN IN YOUTUBE", () -> {
+                            try {
+                                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(currentUrl)));
+                            } catch (Throwable ignored) {
+                                Toast.makeText(MainActivity.this, "No YouTube/browser app available", Toast.LENGTH_SHORT).show();
+                            }
+                            MainActivity.this.exitPlayerToChannels();
+                        },
+                        null, null,
+                        isVod ? "BACK" : "BACK TO CHANNELS", MainActivity.this::exitPlayerToChannels);
+                    webDlg.setOnCancelListener(d -> MainActivity.this.exitPlayerToChannels());
+                    return;
                 }
                 if (isSampleQueueMappingError(error) && hlsDisableChunklessUrls.add(currentUrl)) {
                     playbackLog("HLS SAMPLE_QUEUE_MAPPING fallback disabling chunkless prep url=" + currentUrl);
