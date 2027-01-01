@@ -2811,6 +2811,7 @@ public class MainActivity extends Activity {
         TextView name;
         TextView now;
         TextView next;
+        TextView catBadge;
     }
 
     private void showProviderLiveTv() {
@@ -7943,14 +7944,80 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static final String FAV_SORT_CATEGORY = "category";
+    private static final String FAV_SORT_AZ = "az";
+    private static final String FAV_SORT_ZA = "za";
+
+    private String loadFavSortMode(android.content.SharedPreferences prefs) {
+        String saved = prefs.getString("fav_sort_mode", "");
+        if (FAV_SORT_CATEGORY.equals(saved) || FAV_SORT_AZ.equals(saved) || FAV_SORT_ZA.equals(saved)) {
+            return saved;
+        }
+        return isSortDescending() ? FAV_SORT_ZA : FAV_SORT_AZ;
+    }
+
+    private String favSortChipLabel(String mode) {
+        if (FAV_SORT_CATEGORY.equals(mode)) return "↕  Sort: Category";
+        if (FAV_SORT_ZA.equals(mode)) return "↕  Sort: Z–A";
+        return "↕  Sort: A–Z";
+    }
+
+    private int favTypeRank(String favType) {
+        if ("SERIES".equals(favType)) return 0;
+        if ("MOVIE".equals(favType)) return 1;
+        return 2;
+    }
+
+    private String buildFavouritesSubtitle(List<String[]> rows, android.content.SharedPreferences prefs) {
+        if (rows == null || rows.isEmpty()) {
+            return "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel, movie or show to save it.";
+        }
+        int seriesCnt = 0, movieCnt = 0, liveCnt = 0;
+        for (String[] row : rows) {
+            String[] m = resolveFavouriteMeta(row[0], row[2], prefs);
+            String t = m[7];
+            if ("SERIES".equals(t)) seriesCnt++;
+            else if ("MOVIE".equals(t)) movieCnt++;
+            else liveCnt++;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(rows.size()).append(rows.size() == 1 ? " saved title" : " saved titles");
+        if (seriesCnt > 0) sb.append(" • ").append(seriesCnt).append(seriesCnt == 1 ? " TV Show" : " TV Shows");
+        if (movieCnt > 0) sb.append(" • ").append(movieCnt).append(movieCnt == 1 ? " Movie" : " Movies");
+        if (liveCnt > 0) sb.append(" • ").append(liveCnt).append(" Live TV");
+        return sb.toString();
+    }
+
+    private void sortFavouriteRows(List<String[]> rows, android.content.SharedPreferences prefs, String mode) {
+        if (FAV_SORT_CATEGORY.equals(mode)) {
+            java.util.HashMap<String, Integer> rankByUrlName = new java.util.HashMap<>();
+            for (String[] row : rows) {
+                String[] m = resolveFavouriteMeta(row[0], row[2], prefs);
+                rankByUrlName.put(row[0] + "\0" + row[2], favTypeRank(m[7]));
+            }
+            rows.sort((a, b) -> {
+                Integer ra = rankByUrlName.get(a[0] + "\0" + a[2]);
+                Integer rb = rankByUrlName.get(b[0] + "\0" + b[2]);
+                int cmpRank = Integer.compare(ra != null ? ra : 2, rb != null ? rb : 2);
+                if (cmpRank != 0) return cmpRank;
+                return naturalChannelCompare(a[0], b[0]);
+            });
+        } else if (FAV_SORT_ZA.equals(mode)) {
+            rows.sort((a, b) -> naturalChannelCompare(b[0], a[0]));
+        } else {
+            rows.sort((a, b) -> naturalChannelCompare(a[0], b[0]));
+        }
+    }
+
     private void showFavourites() {
         java.util.ArrayList<String[]> items = new java.util.ArrayList<>();
         for (String name : favourites) {
             String url = favouriteUrls.get(name);
             if (url != null && !url.isEmpty()) items.add(new String[]{name, "Saved favourite", url});
         }
+        android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
         showCatalog("FAVOURITES", "My List",
-            items.isEmpty() ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel, movie or show to save it." : items.size() + " saved titles • Live programmes, Movies & Shows",
+            buildFavouritesSubtitle(items, prefs),
             items.toArray(new String[0][]));
     }
 
@@ -7958,6 +8025,7 @@ public class MainActivity extends Activity {
         activeBrowseSection = section;
         final boolean isFavouritesScreen = "FAVOURITES".equals(section);
         final android.content.SharedPreferences prefs = getSharedPreferences("canadian_iptv", MODE_PRIVATE);
+        final String[] favSortMode = {isFavouritesScreen ? loadFavSortMode(prefs) : ""};
         LinearLayout root = createRoot(section);
         LinearLayout contentPane = new LinearLayout(this);
         contentPane.setOrientation(LinearLayout.VERTICAL);
@@ -7966,7 +8034,11 @@ public class MainActivity extends Activity {
 
         final ArrayList<String[]> listItems = new ArrayList<>();
         java.util.Collections.addAll(listItems, initialItems);
-        listItems.sort((a, b) -> compareForSort(a[0], b[0]));
+        if (isFavouritesScreen) {
+            sortFavouriteRows(listItems, prefs, favSortMode[0]);
+        } else {
+            listItems.sort((a, b) -> compareForSort(a[0], b[0]));
+        }
 
         // Compact Top Banner matching the Live TV / TV Guide header
         LinearLayout banner = new LinearLayout(this);
@@ -8015,7 +8087,9 @@ public class MainActivity extends Activity {
         ocp.rightMargin = dp(8);
         banner.addView(optionsChip, ocp);
 
-        TextView sortChip = text(isSortDescending() ? "↕  Z-A" : "↕  A-Z", 12, WHITE, true);
+        TextView sortChip = text(
+            isFavouritesScreen ? favSortChipLabel(favSortMode[0]) : (isSortDescending() ? "↕  Z-A" : "↕  A-Z"),
+            12, WHITE, true);
         sortChip.setPadding(dp(12), dp(6), dp(12), dp(6));
         sortChip.setFocusable(true);
         sortChip.setClickable(true);
@@ -8100,6 +8174,15 @@ public class MainActivity extends Activity {
                     holder.now.setEllipsize(TextUtils.TruncateAt.END);
                     row.addView(holder.now, new LinearLayout.LayoutParams(0, -2, isFavouritesScreen ? 1.15f : 0.7f));
 
+                    if (isFavouritesScreen) {
+                        holder.catBadge = text("", 10, WHITE, true);
+                        holder.catBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+                        holder.catBadge.setSingleLine(true);
+                        LinearLayout.LayoutParams cbp = params(-2, -2);
+                        cbp.leftMargin = dp(10);
+                        row.addView(holder.catBadge, cbp);
+                    }
+
                     row.setTag(holder);
                     convertView = row;
                 } else {
@@ -8126,6 +8209,28 @@ public class MainActivity extends Activity {
                 String suffix = isFav ? "  ★" : "";
                 holder.name.setText(prefix + name + suffix);
                 holder.name.setTextColor(isPlaying ? RED : WHITE);
+
+                if (holder.catBadge != null) {
+                    if ("SERIES".equals(favType)) {
+                        holder.catBadge.setText("📺 TV SHOW");
+                        GradientDrawable cbg = round(RED_DARK, 5);
+                        cbg.setStroke(dp(1), RED);
+                        holder.catBadge.setBackground(cbg);
+                        holder.catBadge.setTextColor(WHITE);
+                    } else if ("MOVIE".equals(favType)) {
+                        holder.catBadge.setText("🎬 MOVIE");
+                        GradientDrawable cbg = round(PANEL_LIGHT, 5);
+                        cbg.setStroke(dp(1), DIVIDER);
+                        holder.catBadge.setBackground(cbg);
+                        holder.catBadge.setTextColor(WHITE);
+                    } else {
+                        holder.catBadge.setText("📡 LIVE TV");
+                        GradientDrawable cbg = round(BG, 5);
+                        cbg.setStroke(dp(1), DIVIDER);
+                        holder.catBadge.setBackground(cbg);
+                        holder.catBadge.setTextColor(MUTED);
+                    }
+                }
 
                 if (isFavouritesScreen) {
                     String logoUrl = meta[0];
@@ -8248,9 +8353,7 @@ public class MainActivity extends Activity {
                 setChannelFavourite(name, url, logoUrl, streamId, srcLabel, !isFav);
                 if (isFav && isFavouritesScreen) listItems.remove(position);
                 if (isFavouritesScreen) {
-                    subView.setText(listItems.isEmpty()
-                        ? "Nothing saved yet. Hold OK, ▶ or ★ Options on any channel, movie or show to save it."
-                        : listItems.size() + " saved titles • Live programmes, Movies & Shows");
+                    subView.setText(buildFavouritesSubtitle(listItems, prefs));
                 }
                 adapter.notifyDataSetChanged();
                 Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
@@ -8309,12 +8412,32 @@ public class MainActivity extends Activity {
         attachTvListLongPressAndLeftNav(listView, null, () -> focusedCatalogPos[0], true, openCatalogOptions);
 
         sortChip.setOnClickListener(v -> {
-            boolean descending = !isSortDescending();
-            getSharedPreferences("canadian_iptv", MODE_PRIVATE).edit()
-                .putBoolean("sort_descending", descending).apply();
-            sortChip.setText(descending ? "↕  Z-A" : "↕  A-Z");
-            listItems.sort((a, b) -> compareForSort(a[0], b[0]));
-            adapter.notifyDataSetChanged();
+            if (isFavouritesScreen) {
+                String[] sortLabels = {
+                    "📂  By Category (TV Shows → Movies → Live TV)",
+                    "Title (A–Z)",
+                    "Title (Z–A)"
+                };
+                String[] sortModes = {FAV_SORT_CATEGORY, FAV_SORT_AZ, FAV_SORT_ZA};
+                int curSortIdx = FAV_SORT_CATEGORY.equals(favSortMode[0]) ? 0
+                    : (FAV_SORT_ZA.equals(favSortMode[0]) ? 2 : 1);
+                ThemeDialogs.showMenu(MainActivity.this, "↕", "Sort My List", sortLabels, curSortIdx, idx -> {
+                    String nextMode = sortModes[idx];
+                    favSortMode[0] = nextMode;
+                    prefs.edit().putString("fav_sort_mode", nextMode).apply();
+                    sortChip.setText(favSortChipLabel(nextMode));
+                    sortFavouriteRows(listItems, prefs, nextMode);
+                    subView.setText(buildFavouritesSubtitle(listItems, prefs));
+                    adapter.notifyDataSetChanged();
+                    if (!listItems.isEmpty()) listView.setSelection(0);
+                }, "CANCEL");
+            } else {
+                boolean descending = !isSortDescending();
+                prefs.edit().putBoolean("sort_descending", descending).apply();
+                sortChip.setText(descending ? "↕  Z-A" : "↕  A-Z");
+                listItems.sort((a, b) -> compareForSort(a[0], b[0]));
+                adapter.notifyDataSetChanged();
+            }
         });
 
         int targetIdx = 0;

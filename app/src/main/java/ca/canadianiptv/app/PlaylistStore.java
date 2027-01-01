@@ -647,6 +647,7 @@ final class PlaylistStore {
             JSONObject settings = new JSONObject();
             settings.put("catalog_refresh_choice", prefs.getInt("catalog_refresh_choice", 2));
             settings.put("sort_descending", prefs.getBoolean("sort_descending", false));
+            settings.put("fav_sort_mode", prefs.getString("fav_sort_mode", prefs.getBoolean("sort_descending", false) ? "za" : "az"));
             settings.put("startup_mode", prefs.getString("startup_mode", "HOME"));
             settings.put("screen_margin_dp", prefs.getInt("screen_margin_dp", 0));
             settings.put("live_output_format", prefs.getString("live_output_format", "ts"));
@@ -738,6 +739,10 @@ final class PlaylistStore {
             if (s != null) {
                 if (s.has("catalog_refresh_choice")) ed.putInt("catalog_refresh_choice", s.optInt("catalog_refresh_choice", 2));
                 if (s.has("sort_descending")) ed.putBoolean("sort_descending", s.optBoolean("sort_descending", false));
+                if (s.has("fav_sort_mode")) {
+                    String fm = s.optString("fav_sort_mode", "");
+                    if ("category".equals(fm) || "az".equals(fm) || "za".equals(fm)) ed.putString("fav_sort_mode", fm);
+                }
                 if (s.has("startup_mode")) ed.putString("startup_mode", s.optString("startup_mode", "HOME"));
                 if (s.has("screen_margin_dp")) ed.putInt("screen_margin_dp", s.optInt("screen_margin_dp", 0));
                 if (s.has("live_output_format")) ed.putString("live_output_format", s.optString("live_output_format", "ts"));
