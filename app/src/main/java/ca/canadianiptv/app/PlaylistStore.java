@@ -651,6 +651,7 @@ final class PlaylistStore {
             settings.put("startup_mode", prefs.getString("startup_mode", "HOME"));
             settings.put("screen_margin_dp", prefs.getInt("screen_margin_dp", 0));
             settings.put("live_output_format", prefs.getString("live_output_format", "ts"));
+            settings.put("stream_user_agent", prefs.getString("stream_user_agent", "default"));
             settings.put("default_compat_decoder", prefs.getBoolean("default_compat_decoder", false));
             settings.put("auto_frame_rate", prefs.getBoolean("auto_frame_rate", true));
             settings.put("inactivity_stop_hours", prefs.getInt("inactivity_stop_hours", 4));
@@ -746,6 +747,12 @@ final class PlaylistStore {
                 if (s.has("startup_mode")) ed.putString("startup_mode", s.optString("startup_mode", "HOME"));
                 if (s.has("screen_margin_dp")) ed.putInt("screen_margin_dp", s.optInt("screen_margin_dp", 0));
                 if (s.has("live_output_format")) ed.putString("live_output_format", s.optString("live_output_format", "ts"));
+                if (s.has("stream_user_agent")) {
+                    String ua = s.optString("stream_user_agent", "default");
+                    if ("default".equals(ua) || "vlc".equals(ua) || "tivimate".equals(ua) || "exoplayer".equals(ua)) {
+                        ed.putString("stream_user_agent", ua);
+                    }
+                }
                 if (s.has("default_compat_decoder")) ed.putBoolean("default_compat_decoder", s.optBoolean("default_compat_decoder", false));
                 if (s.has("auto_frame_rate")) ed.putBoolean("auto_frame_rate", s.optBoolean("auto_frame_rate", true));
                 if (s.has("inactivity_stop_hours")) ed.putInt("inactivity_stop_hours", s.optInt("inactivity_stop_hours", 4));
