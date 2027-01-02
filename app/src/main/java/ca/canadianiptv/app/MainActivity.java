@@ -5066,6 +5066,34 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private static boolean isClassicTvOrGameShowFreeChannel(String chName, String groupTitle, String sourceLabel) {
+        String hay = ((chName == null ? "" : chName) + " "
+            + (groupTitle == null ? "" : groupTitle) + " "
+            + (sourceLabel == null ? "" : sourceLabel)).toLowerCase(Locale.ROOT);
+        if (hay.contains("stingray") || hay.contains("vevo") || hay.contains("mtv classic")
+                || hay.contains("classic rock") || hay.contains("classical") || hay.contains("classica (")) {
+            return false;
+        }
+        if (groupTitle != null && groupTitle.toLowerCase(Locale.ROOT).contains("music")) {
+            return false;
+        }
+        return hay.contains("game show") || hay.contains("price is right") || hay.contains("barker era")
+            || hay.contains("jeopardy") || hay.contains("wheel of fortune") || hay.contains("family feud")
+            || hay.contains("sitcom") || hay.contains("tv land") || hay.contains("cheers")
+            || hay.contains("frasier") || hay.contains("married with children") || hay.contains("family ties")
+            || hay.contains("three's company") || hay.contains("happy days") || hay.contains("90210")
+            || hay.contains("degrassi") || hay.contains("i love lucy") || hay.contains("beverly hillbillies")
+            || hay.contains("andy griffith") || hay.contains("hogan's heroes") || hay.contains("love boat")
+            || hay.contains("matlock") || hay.contains("perry mason") || hay.contains("twilight zone")
+            || hay.contains("doctor who classic") || hay.contains("midsomer murders") || hay.contains("johnny carson")
+            || hay.contains("carol burnett") || hay.contains("pbs retro")
+            || hay.contains("classic tv") || hay.contains("retro action") || hay.contains("retro crime")
+            || hay.contains("retro kid") || hay.contains("90s kids") || hay.contains("90's kids")
+            || hay.contains("90s throwback") || hay.contains("80s rewind") || hay.contains("70s cinema")
+            || hay.contains("bet classics") || hay.contains("bet throwbacks") || hay.contains("cinevault 80s")
+            || hay.contains("cinevault westerns") || hay.contains("classic movie") || hay.contains("classic cinema");
+    }
+
     private java.util.HashMap<String, Set<String>> parseFreeLanguageIndex(String langUrl, boolean forceRefresh) throws Exception {
         java.util.HashMap<String, Set<String>> out = new java.util.HashMap<>();
         try (BufferedReader reader = openFreeM3uReader(langUrl, forceRefresh)) {
@@ -5175,6 +5203,9 @@ public class MainActivity extends Activity {
                             Set<String> set = new java.util.HashSet<>();
                             set.add(primaryCat);
                             if (fastInfo != null) set.add(fastInfo[0]);
+                            if (isClassicTvOrGameShowFreeChannel(chName, catTitle, primarySource)) {
+                                set.add("classic_tv_games");
+                            }
                             membership.put(streamUrl, set);
                         } else {
                             if (isGenreCat && !discoveredDynamicCats.containsKey(catId)) {
@@ -5185,6 +5216,9 @@ public class MainActivity extends Activity {
                             if (set != null) {
                                 set.add(primaryCat);
                                 if (fastInfo != null) set.add(fastInfo[0]);
+                                if (isClassicTvOrGameShowFreeChannel(chName, catTitle, existing[1])) {
+                                    set.add("classic_tv_games");
+                                }
                             }
                         }
                         if (!langHint.isEmpty()) {
@@ -5260,6 +5294,9 @@ public class MainActivity extends Activity {
                         orderedCategories.put(fsrc[0], fsrc[1]);
                     }
                 }
+            }
+            if (catCounts.getOrDefault("classic_tv_games", 0) > 0) {
+                orderedCategories.put("classic_tv_games", "📺  Classic TV & Game Shows");
             }
             for (String prefCat : IPTV_ORG_CATEGORY_ORDER) {
                 String cid = "iptvorg_cat_" + prefCat.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
@@ -5588,7 +5625,7 @@ public class MainActivity extends Activity {
                 final Runnable[] exitSubmenuRef = {null};
                 final java.util.function.Predicate<String> isDrillableCountryCat = cid -> {
                     if (cid == null || cid.isEmpty() || FAV_CAT.equals(cid)) return false;
-                    if (cid.startsWith("iptvorg_cat_")) return false;
+                    if (cid.startsWith("iptvorg_cat_") || "classic_tv_games".equals(cid)) return false;
                     LinkedHashMap<String, Integer> lm = data.catLangCounts.get(cid);
                     return lm != null && lm.size() > 1;
                 };
