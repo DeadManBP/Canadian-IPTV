@@ -6326,8 +6326,8 @@ public class MainActivity extends Activity {
 
     private void showArchiveNoticeDialog() {
         ThemeDialogs.showMessage(this, "🎞", "Free VOD • Internet Archive",
-            "Canadian IPTV streams Free VOD titles directly from curated Public Domain & Open-Access collections at Archive.org "
-                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy Classics, Silent Cinema, Classic Cartoons, Vintage TV, and Prelinger Archives).\n\n"
+            "Canadian IPTV streams Free VOD titles directly from curated Public Domain & Creative Commons / Open-Access collections at Archive.org "
+                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy Classics, Silent Cinema, Classic Cartoons, Vintage TV, Classic Sitcoms, PD & Indie Wrestling, and Prelinger Archives).\n\n"
                 + "• Compatibility: Only H.264 / MPEG4 (.mp4) streams are indexed for reliable TV playback.\n"
                 + "• Subtitles: OpenSubtitles v3 uses each Archive title and year to find matching captions.\n"
                 + "• Note: Mirror throughput can vary across vintage community transfers.",
@@ -6551,7 +6551,7 @@ public class MainActivity extends Activity {
         toolsBar.setPadding(dp(16), dp(8), dp(16), dp(8));
         contentPane.addView(toolsBar, params(-1, -2));
 
-        EditText searchEt = inputField("Search Archive.org titles (e.g. Chaplin, Night, Flash Gordon)…");
+        EditText searchEt = inputField("Search Archive.org titles (e.g. Chaplin, Lucy, Hillbillies, Wrestling)…");
         searchEt.setText(freeVodQuery);
         toolsBar.addView(searchEt, new LinearLayout.LayoutParams(0, dp(38), 1f));
 
