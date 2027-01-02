@@ -2,6 +2,7 @@ package ca.canadianiptv.app;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -150,12 +151,14 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         playbackLog("ACTIVITY onPause playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null || activeNativeMediaPlayer != null));
         pausePlaybackForLifecycle("onPause");
+        pauseYouTubeWebViewIfOpen();
         super.onPause();
     }
 
     @Override protected void onResume() {
         super.onResume();
         AppUpdater.onHostResume(this);
+        resumeYouTubeWebViewIfOpen();
         playbackLog("ACTIVITY onResume playerOpen=" + playerOpen + " playerPresent=" + (activePlayer != null || activeNativeMediaPlayer != null) + " pausedByLifecycle=" + playerPausedByLifecycle);
         if (playerOpen && lifecycleReleasedInStop && activePlayer == null && activeNativeMediaPlayer == null
                 && liveReconnectRunnable == null && !lastPlayedPlaybackUrl.isEmpty()) {
@@ -225,6 +228,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         playbackLog("ACTIVITY onDestroy finishing=" + isFinishing() + " changingConfig=" + isChangingConfigurations());
+        closeYouTubeWebViewIfOpen();
         stopSleepTimer();
         stopInactivityTimer();
         if (activeQrServer != null) {
@@ -391,6 +395,19 @@ public class MainActivity extends Activity {
     private Runnable inactivityRunnable;
     private LocalQrSetupServer activeQrServer;
     private boolean ignoreNextOkKeyUp = false;
+    private Dialog ytWebDialog;
+    private android.webkit.WebView ytWebView;
+    private FrameLayout ytFullscreenSlot;
+    private View ytTopBar;
+    private View ytErrorBanner;
+    private TextView ytErrorMsgView;
+    private View ytCustomView;
+    private android.webkit.WebChromeClient.CustomViewCallback ytCustomViewCallback;
+    private TextView ytFavBtn;
+    private String ytCurrentVideoId = "";
+    private String ytCurrentTitle = "";
+    private String ytCurrentYear = "";
+    private boolean ytWasPausedByLifecycle = false;
     private LruCache<String, Bitmap> logoCache;
     private final LruCache<String, String[]> epgCache = new LruCache<>(500);
     private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
@@ -3979,10 +3996,27 @@ public class MainActivity extends Activity {
 
                 java.util.concurrent.CompletableFuture<ArchiveVodHelper.SearchResult> archiveFut = !needArchive ? null
                     : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        ArchiveVodHelper.SearchResult ar = null;
+                        YouTubeVodHelper.FetchResult yr = null;
                         try {
-                            return ArchiveVodHelper.search(MainActivity.this, "all", "popular",
+                            ar = ArchiveVodHelper.search(MainActivity.this, "all", "popular",
                                 rawQuery, 0, "FREE VOD".equals(scope) ? 40 : 12, false);
-                        } catch (Exception e) { return null; }
+                        } catch (Exception ignored) { }
+                        try {
+                            yr = YouTubeVodHelper.search(MainActivity.this, YouTubeVodHelper.COL_YT_ALL,
+                                "popular", rawQuery, 0, "FREE VOD".equals(scope) ? 30 : 10, false);
+                        } catch (Exception ignored) { }
+                        if (yr == null || yr.items.isEmpty()) return ar;
+                        if (ar == null || ar.items.isEmpty()) {
+                            return new ArchiveVodHelper.SearchResult(yr.items, yr.totalCount, 0);
+                        }
+                        ArrayList<ArchiveVodHelper.ArchiveItem> merged = new ArrayList<>();
+                        int max = Math.max(ar.items.size(), yr.items.size());
+                        for (int i = 0; i < max; i++) {
+                            if (i < yr.items.size()) merged.add(yr.items.get(i));
+                            if (i < ar.items.size()) merged.add(ar.items.get(i));
+                        }
+                        return new ArchiveVodHelper.SearchResult(merged, ar.numFound + yr.totalCount, 0);
                     }, searchExecutor);
 
                 java.util.concurrent.CompletableFuture<VodCatalogResult> moviesFut = !needMovies ? null
@@ -4112,9 +4146,12 @@ public class MainActivity extends Activity {
                 if (archiveData != null && archiveData.items != null) {
                     for (int ai = 0; ai < archiveData.items.size(); ai++) {
                         ArchiveVodHelper.ArchiveItem ar = archiveData.items.get(ai);
+                        boolean isYt = YouTubeVodHelper.isYouTubeItem(ar.identifier);
                         String arDetail = "FREE VOD • " + (ar.year.isEmpty() ? ar.collectionLabel : (ar.year + " • " + ar.collectionLabel));
+                        String arUrl = isYt ? YouTubeVodHelper.toItemId(ar.identifier) : ("archive_item:" + ar.identifier);
+                        String arSrc = isYt ? "Free VOD • YouTube" : "Free VOD";
                         archiveHits.add(new Object[]{100 - ai, new String[]{
-                            ar.title, arDetail, "archive_item:" + ar.identifier, ar.posterUrl, "ARCHIVE", ar.year, "Free VOD"
+                            ar.title, arDetail, arUrl, ar.posterUrl, "ARCHIVE", ar.year, arSrc
                         }});
                     }
                 }
@@ -4330,11 +4367,14 @@ public class MainActivity extends Activity {
                     Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
                 });
             } else if ("ARCHIVE".equals(kind)) {
-                optList.add("▶  Play / Select Video Files");
+                boolean isYtSearch = YouTubeVodHelper.isYouTubeItem(urlOrId);
+                optList.add(isYtSearch ? "▶  Watch in YouTube WebView" : "▶  Play / Select Video Files");
                 optActions.add(() -> openArchiveItemAndPlay(name, urlOrId, streamId, "SEARCH"));
                 optList.add(isFav ? "☆  Remove from My List" : "★  Add to My List");
                 optActions.add(() -> {
-                    setChannelFavourite(name, urlOrId, logoUrl, streamId, "Free VOD", !isFav);
+                    String favUrl = isYtSearch ? YouTubeVodHelper.toItemId(urlOrId) : urlOrId;
+                    String favSrc = isYtSearch ? "Free VOD • YouTube" : "Free VOD";
+                    setChannelFavourite(name, favUrl, logoUrl, streamId, favSrc, !isFav);
                     resultsAdapter.notifyDataSetChanged();
                     Toast.makeText(MainActivity.this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
                 });
@@ -6362,16 +6402,410 @@ public class MainActivity extends Activity {
     }
 
     private void showArchiveNoticeDialog() {
-        ThemeDialogs.showMessage(this, "🎞", "Free VOD • Internet Archive",
-            "Canadian IPTV streams Free VOD titles directly from curated Public Domain & Creative Commons / Open-Access collections at Archive.org "
-                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy Classics, Silent Cinema, Classic Cartoons, Vintage TV, Classic Sitcoms, PD & Indie Wrestling, and Prelinger Archives).\n\n"
-                + "• Compatibility: Only H.264 / MPEG4 (.mp4) streams are indexed for reliable TV playback.\n"
-                + "• Subtitles: OpenSubtitles v3 uses each Archive title and year to find matching captions.\n"
-                + "• Note: Mirror throughput can vary across vintage community transfers.",
+        ThemeDialogs.showMessage(this, "🎞", "Free VOD • Archive & YouTube",
+            "Canadian IPTV streams Free VOD titles from curated Public Domain & Open-Access collections at Archive.org alongside official free YouTube channels "
+                + "(Gabriel Iglesias @fluffyguy, WWE Vault @WWEVault, WCW Official @WCW).\n\n"
+                + "• Archive.org: H.264 / MPEG4 (.mp4) streams play natively with OpenSubtitles v3 captions.\n"
+                + "• YouTube Official: Plays directly via YouTube’s official IFrame Player inside an in-app WebView.\n"
+                + "• Controls: Use D-pad Back to close, Menu for playback bar, or Open in YouTube App anytime.",
             "OK", null);
     }
 
+    private TextView buildYtOverlayControlBtn(String label, boolean accent) {
+        TextView btn = text(label, 12, WHITE, true);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setFocusable(true);
+        btn.setFocusableInTouchMode(true);
+        btn.setClickable(true);
+        GradientDrawable idle = ThemeDialogs.round(this, accent ? RED_DARK : PANEL_LIGHT, 8);
+        idle.setStroke(dp(1), accent ? RED : DIVIDER);
+        GradientDrawable foc = ThemeDialogs.round(this, RED, 8);
+        foc.setStroke(dp(2), WHITE);
+        btn.setBackground(idle);
+        btn.setOnFocusChangeListener((v, hasFocus) -> {
+            btn.setBackground(hasFocus ? foc : idle);
+            btn.setScaleX(hasFocus ? 1.04f : 1.0f);
+            btn.setScaleY(hasFocus ? 1.04f : 1.0f);
+        });
+        return btn;
+    }
+
+    private void ytEvalJs(String jsCall) {
+        if (ytWebView == null) return;
+        try {
+            ytWebView.evaluateJavascript("try{" + jsCall + ";}catch(e){}", null);
+        } catch (Throwable ignored) { }
+    }
+
+    private void pauseYouTubeWebViewIfOpen() {
+        if (ytWebDialog != null && ytWebDialog.isShowing() && ytWebView != null) {
+            ytWasPausedByLifecycle = true;
+            ytEvalJs("window.ytPause&&window.ytPause()");
+            try { ytWebView.onPause(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void resumeYouTubeWebViewIfOpen() {
+        if (ytWebDialog != null && ytWebDialog.isShowing() && ytWebView != null) {
+            try { ytWebView.onResume(); } catch (Throwable ignored) { }
+            ytWasPausedByLifecycle = false;
+        }
+    }
+
+    private void closeYouTubeWebViewIfOpen() {
+        Dialog dlg = ytWebDialog;
+        ytWebDialog = null;
+        if (dlg != null) {
+            try {
+                if (dlg.isShowing()) dlg.dismiss();
+            } catch (Throwable ignored) { }
+        }
+        destroyYouTubeWebViewResources();
+    }
+
+    private void destroyYouTubeWebViewResources() {
+        if (ytCustomViewCallback != null) {
+            try { ytCustomViewCallback.onCustomViewHidden(); } catch (Throwable ignored) { }
+            ytCustomViewCallback = null;
+        }
+        ytCustomView = null;
+        android.webkit.WebView wv = ytWebView;
+        ytWebView = null;
+        ytFullscreenSlot = null;
+        ytErrorBanner = null;
+        ytErrorMsgView = null;
+        ytTopBar = null;
+        ytFavBtn = null;
+        ytWasPausedByLifecycle = false;
+        if (wv != null) {
+            try { wv.stopLoading(); } catch (Throwable ignored) { }
+            try { wv.evaluateJavascript("try{if(window.ytPause)window.ytPause();}catch(e){}", null); } catch (Throwable ignored) { }
+            try { wv.onPause(); } catch (Throwable ignored) { }
+            try { wv.loadUrl("about:blank"); } catch (Throwable ignored) { }
+            try {
+                ViewGroup p = (ViewGroup) wv.getParent();
+                if (p != null) p.removeView(wv);
+            } catch (Throwable ignored) { }
+            try { wv.removeAllViews(); } catch (Throwable ignored) { }
+            try { wv.destroy(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void openYouTubeWebViewPlayer(String title, String rawVideoId, String yearHint, String backSection) {
+        String vid = YouTubeVodHelper.extractVideoId(rawVideoId).replaceAll("[^A-Za-z0-9_-]", "");
+        if (vid.isEmpty()) {
+            Toast.makeText(this, "Invalid YouTube video ID", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        activeBrowseSection = (backSection != null && !backSection.isEmpty()) ? backSection : "FREE VOD";
+        lastOpenedFreeTv = false;
+
+        cancelPendingLiveReconnect();
+        releaseActivePlayer(false);
+        closeYouTubeWebViewIfOpen();
+
+        ytCurrentVideoId = vid;
+        ytCurrentTitle = (title == null || title.trim().isEmpty()) ? "YouTube Video" : title.trim();
+        ytCurrentYear = yearHint == null ? "" : yearHint.trim();
+        String itemId = YouTubeVodHelper.toItemId(vid);
+
+        final TextView[] focusControls = new TextView[6];
+        Dialog dlg = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
+            @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                int code = event.getKeyCode();
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) {
+                        if (ytCustomView != null && ytCustomViewCallback != null) {
+                            try { ytCustomViewCallback.onCustomViewHidden(); } catch (Throwable ignored) { }
+                        } else {
+                            closeYouTubeWebViewIfOpen();
+                        }
+                    }
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) ytEvalJs("window.ytTogglePlay&&window.ytTogglePlay()");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) ytEvalJs("window.ytPlay&&window.ytPlay()");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) ytEvalJs("window.ytPause&&window.ytPause()");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) ytEvalJs("window.ytSeekBy&&window.ytSeekBy(-10)");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) ytEvalJs("window.ytSeekBy&&window.ytSeekBy(10)");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MENU) {
+                    if (event.getAction() == KeyEvent.ACTION_UP && focusControls[1] != null) {
+                        focusControls[1].requestFocus();
+                    }
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+        };
+        ytWebDialog = dlg;
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+        }
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        LinearLayout playerCol = new LinearLayout(this);
+        playerCol.setOrientation(LinearLayout.VERTICAL);
+        playerCol.setBackgroundColor(Color.BLACK);
+        root.addView(playerCol, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(Color.rgb(16, 19, 25));
+        topBar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        ytTopBar = topBar;
+        playerCol.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView backBtn = buildYtOverlayControlBtn("← Back", false);
+        backBtn.setOnClickListener(v -> closeYouTubeWebViewIfOpen());
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(-2, -2);
+        backLp.rightMargin = dp(10);
+        topBar.addView(backBtn, backLp);
+        focusControls[0] = backBtn;
+
+        TextView titleTv = text(ytCurrentTitle
+            + (ytCurrentYear.isEmpty() ? "" : " (" + ytCurrentYear + ")")
+            + " • YouTube Official", 14, WHITE, true);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        titleLp.rightMargin = dp(10);
+        topBar.addView(titleTv, titleLp);
+
+        TextView playBtn = buildYtOverlayControlBtn("▶/⏸ Play", true);
+        playBtn.setOnClickListener(v -> ytEvalJs("window.ytTogglePlay&&window.ytTogglePlay()"));
+        LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(-2, -2);
+        ctrlLp.rightMargin = dp(6);
+        topBar.addView(playBtn, ctrlLp);
+        focusControls[1] = playBtn;
+
+        TextView rwBtn = buildYtOverlayControlBtn("⏪ -10s", false);
+        rwBtn.setOnClickListener(v -> ytEvalJs("window.ytSeekBy&&window.ytSeekBy(-10)"));
+        LinearLayout.LayoutParams rwLp = new LinearLayout.LayoutParams(-2, -2);
+        rwLp.rightMargin = dp(6);
+        topBar.addView(rwBtn, rwLp);
+        focusControls[2] = rwBtn;
+
+        TextView ffBtn = buildYtOverlayControlBtn("⏩ +10s", false);
+        ffBtn.setOnClickListener(v -> ytEvalJs("window.ytSeekBy&&window.ytSeekBy(10)"));
+        LinearLayout.LayoutParams ffLp = new LinearLayout.LayoutParams(-2, -2);
+        ffLp.rightMargin = dp(6);
+        topBar.addView(ffBtn, ffLp);
+        focusControls[3] = ffBtn;
+
+        boolean initFav = favourites.contains(ytCurrentTitle);
+        TextView favBtn = buildYtOverlayControlBtn(initFav ? "★ Saved" : "☆ My List", false);
+        ytFavBtn = favBtn;
+        favBtn.setOnClickListener(v -> {
+            boolean nowFav = !favourites.contains(ytCurrentTitle);
+            setChannelFavourite(ytCurrentTitle, itemId, YouTubeVodHelper.posterUrlForVideoId(vid),
+                ytCurrentYear, "Free VOD • YouTube", nowFav);
+            favBtn.setText(nowFav ? "★ Saved" : "☆ My List");
+            Toast.makeText(this, nowFav ? "Added to My List ★" : "Removed from My List", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams favLp = new LinearLayout.LayoutParams(-2, -2);
+        favLp.rightMargin = dp(6);
+        topBar.addView(favBtn, favLp);
+        focusControls[4] = favBtn;
+
+        TextView openExtBtn = buildYtOverlayControlBtn("↗ YouTube App", false);
+        openExtBtn.setOnClickListener(v -> {
+            try {
+                Intent ext = new Intent(Intent.ACTION_VIEW, Uri.parse(YouTubeVodHelper.watchUrlForVideoId(vid)));
+                closeYouTubeWebViewIfOpen();
+                startActivity(ext);
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not open YouTube app", Toast.LENGTH_SHORT).show();
+            }
+        });
+        topBar.addView(openExtBtn, new LinearLayout.LayoutParams(-2, -2));
+        focusControls[5] = openExtBtn;
+
+        View topDiv = new View(this);
+        topDiv.setBackgroundColor(DIVIDER);
+        playerCol.addView(topDiv, new LinearLayout.LayoutParams(-1, 1));
+
+        FrameLayout webWrap = new FrameLayout(this);
+        webWrap.setBackgroundColor(Color.BLACK);
+        playerCol.addView(webWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        android.webkit.WebView wv = new android.webkit.WebView(this);
+        ytWebView = wv;
+        wv.setId(View.generateViewId());
+        wv.setBackgroundColor(Color.BLACK);
+        wv.setFocusable(true);
+        wv.setFocusableInTouchMode(true);
+        android.webkit.WebSettings ws = wv.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setLoadWithOverviewMode(true);
+        ws.setUseWideViewPort(true);
+        ws.setSupportZoom(false);
+        ws.setBuiltInZoomControls(false);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+            ws.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        }
+        try {
+            android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+                cm.setAcceptThirdPartyCookies(wv, true);
+            }
+        } catch (Throwable ignored) { }
+
+        LinearLayout errBanner = new LinearLayout(this);
+        errBanner.setOrientation(LinearLayout.VERTICAL);
+        errBanner.setGravity(Gravity.CENTER);
+        errBanner.setPadding(dp(24), dp(20), dp(24), dp(20));
+        GradientDrawable errBg = ThemeDialogs.round(this, PANEL, 12);
+        errBg.setStroke(dp(2), RED);
+        errBanner.setBackground(errBg);
+        errBanner.setVisibility(View.GONE);
+        ytErrorBanner = errBanner;
+
+        TextView errTitle = text("YouTube Embed Unavailable", 16, WHITE, true);
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(-2, -2);
+        etLp.bottomMargin = dp(6);
+        errBanner.addView(errTitle, etLp);
+        TextView errMsg = text("", 13, MUTED, false);
+        errMsg.setGravity(Gravity.CENTER);
+        ytErrorMsgView = errMsg;
+        LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(-2, -2);
+        emLp.bottomMargin = dp(14);
+        errBanner.addView(errMsg, emLp);
+
+        LinearLayout errBtns = new LinearLayout(this);
+        errBtns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView errOpenYt = buildYtOverlayControlBtn("↗ Open in YouTube App", true);
+        errOpenYt.setOnClickListener(v -> openExtBtn.performClick());
+        LinearLayout.LayoutParams eoLp = new LinearLayout.LayoutParams(-2, -2);
+        eoLp.rightMargin = dp(10);
+        errBtns.addView(errOpenYt, eoLp);
+        TextView errRetry = buildYtOverlayControlBtn("↺ Reload", false);
+        errRetry.setOnClickListener(v -> {
+            errBanner.setVisibility(View.GONE);
+            wv.loadDataWithBaseURL(YouTubeVodHelper.EMBED_BASE_ORIGIN,
+                YouTubeVodHelper.buildEmbedPlayerHtml(vid), "text/html", "utf-8", null);
+        });
+        LinearLayout.LayoutParams erLp = new LinearLayout.LayoutParams(-2, -2);
+        erLp.rightMargin = dp(10);
+        errBtns.addView(errRetry, erLp);
+        TextView errClose = buildYtOverlayControlBtn("✕ Close", false);
+        errClose.setOnClickListener(v -> closeYouTubeWebViewIfOpen());
+        errBtns.addView(errClose);
+        errBanner.addView(errBtns);
+
+        class YtBridge {
+            @android.webkit.JavascriptInterface public void onYtReady() {
+                runOnUiThread(() -> {
+                    if (ytErrorBanner != null) ytErrorBanner.setVisibility(View.GONE);
+                });
+            }
+            @android.webkit.JavascriptInterface public void onYtState(int state) { }
+            @android.webkit.JavascriptInterface public void onYtError(int errCode) {
+                runOnUiThread(() -> {
+                    if (ytErrorBanner == null || ytErrorMsgView == null) return;
+                    ytErrorMsgView.setText("YouTube player reported Error " + errCode
+                        + ". You can reload or open this official video in the YouTube app.");
+                    ytErrorBanner.setVisibility(View.VISIBLE);
+                    errOpenYt.requestFocus();
+                });
+            }
+        }
+        wv.addJavascriptInterface(new YtBridge(), "AndroidYt");
+        wv.setWebViewClient(new android.webkit.WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                if (uri == null) return false;
+                String s = uri.toString().toLowerCase(Locale.ROOT);
+                if (s.contains("/embed/") || s.contains("canadianiptv.app") || s.contains("accounts.google.")) {
+                    return false;
+                }
+                if (s.startsWith("http://") || s.startsWith("https://")) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                        return true;
+                    } catch (Throwable ignored) { }
+                }
+                return false;
+            }
+        });
+
+        FrameLayout fullSlot = new FrameLayout(this);
+        fullSlot.setBackgroundColor(Color.BLACK);
+        fullSlot.setVisibility(View.GONE);
+        ytFullscreenSlot = fullSlot;
+
+        wv.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (ytCustomView != null) {
+                    onHideCustomView();
+                    return;
+                }
+                ytCustomView = view;
+                ytCustomViewCallback = callback;
+                fullSlot.removeAllViews();
+                fullSlot.addView(view, new FrameLayout.LayoutParams(-1, -1));
+                fullSlot.setVisibility(View.VISIBLE);
+                playerCol.setVisibility(View.GONE);
+            }
+            @Override public void onHideCustomView() {
+                if (ytCustomView == null) return;
+                fullSlot.removeAllViews();
+                fullSlot.setVisibility(View.GONE);
+                playerCol.setVisibility(View.VISIBLE);
+                if (ytCustomViewCallback != null) {
+                    try { ytCustomViewCallback.onCustomViewHidden(); } catch (Throwable ignored) { }
+                    ytCustomViewCallback = null;
+                }
+                ytCustomView = null;
+            }
+        });
+
+        webWrap.addView(wv, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout.LayoutParams errLp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        errLp.leftMargin = dp(24);
+        errLp.rightMargin = dp(24);
+        webWrap.addView(errBanner, errLp);
+        root.addView(fullSlot, new FrameLayout.LayoutParams(-1, -1));
+
+        for (TextView b : focusControls) {
+            if (b != null) b.setNextFocusDownId(wv.getId());
+        }
+
+        dlg.setContentView(root);
+        dlg.setOnDismissListener(d -> destroyYouTubeWebViewResources());
+        dlg.show();
+        playBtn.requestFocus();
+        wv.loadDataWithBaseURL(YouTubeVodHelper.EMBED_BASE_ORIGIN,
+            YouTubeVodHelper.buildEmbedPlayerHtml(vid), "text/html", "utf-8", null);
+    }
+
     private void openArchiveItemAndPlay(String title, String rawId, String yearHint, String backSection) {
+        if (YouTubeVodHelper.isYouTubeItem(rawId)) {
+            openYouTubeWebViewPlayer(title, YouTubeVodHelper.extractVideoId(rawId), yearHint, backSection);
+            return;
+        }
         String cleanId = (rawId == null ? "" : rawId).replaceFirst("(?i)^archive_item:", "").trim();
         if (cleanId.isEmpty()) {
             Toast.makeText(this, "Missing Archive.org item ID", Toast.LENGTH_SHORT).show();
@@ -6451,16 +6885,19 @@ public class MainActivity extends Activity {
 
     private void showArchiveItemOptions(ArchiveVodHelper.ArchiveItem item, Runnable onFavChanged) {
         boolean isFav = favourites.contains(item.title);
+        boolean isYt = YouTubeVodHelper.isYouTubeItem(item.identifier);
         String[] opts = {
-            "▶  Play / Select Video Files",
+            isYt ? "▶  Watch in YouTube WebView" : "▶  Play / Select Video Files",
             isFav ? "☆  Remove from My List" : "★  Add to My List",
-            "ⓘ  Synopsis & Archive Details"
+            isYt ? "ⓘ  Channel & Video Details" : "ⓘ  Synopsis & Archive Details"
         };
-        ThemeDialogs.showMenu(this, "🎞", item.title + (item.year.isEmpty() ? "" : " (" + item.year + ")"), opts, -1, idx -> {
+        ThemeDialogs.showMenu(this, isYt ? "▶" : "🎞", item.title + (item.year.isEmpty() ? "" : " (" + item.year + ")"), opts, -1, idx -> {
             if (idx == 0) {
                 openArchiveItemAndPlay(item.title, item.identifier, item.year, "FREE VOD");
             } else if (idx == 1) {
-                setChannelFavourite(item.title, "archive_item:" + item.identifier, item.posterUrl, item.year, "Free VOD", !isFav);
+                String favUrl = isYt ? YouTubeVodHelper.toItemId(item.identifier) : ("archive_item:" + item.identifier);
+                String favSrc = isYt ? "Free VOD • YouTube" : "Free VOD";
+                setChannelFavourite(item.title, favUrl, item.posterUrl, item.year, favSrc, !isFav);
                 Toast.makeText(this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
                 if (onFavChanged != null) onFavChanged.run();
             } else if (idx == 2) {
@@ -6470,8 +6907,15 @@ public class MainActivity extends Activity {
                 if (!item.creator.isEmpty()) sb.append("Creator: ").append(item.creator).append("\n");
                 if (item.downloads > 0L) sb.append("Downloads: ").append(item.downloads).append("\n");
                 if (item.avgRating > 0.05) sb.append("Rating: ★ ").append(String.format(Locale.US, "%.1f", item.avgRating)).append("\n");
-                sb.append("Item ID: ").append(item.identifier).append("\n\n");
-                sb.append(item.description.isEmpty() ? "Public domain / open-access media hosted by Archive.org." : item.description);
+                if (isYt) {
+                    String vid = YouTubeVodHelper.extractVideoId(item.identifier);
+                    sb.append("YouTube ID: ").append(vid).append("\n");
+                    sb.append("Playback: Official YouTube IFrame WebView\n\n");
+                    sb.append(item.description.isEmpty() ? "Official free upload hosted on YouTube." : item.description);
+                } else {
+                    sb.append("Item ID: ").append(item.identifier).append("\n\n");
+                    sb.append(item.description.isEmpty() ? "Public domain / open-access media hosted by Archive.org." : item.description);
+                }
                 ThemeDialogs.showMessage(this, "ⓘ", item.title, sb.toString(), "OK", null);
             }
         }, "CLOSE");
@@ -6494,7 +6938,7 @@ public class MainActivity extends Activity {
         categoryHeader.setPadding(dp(14), dp(12), dp(10), dp(10));
         categoryPane.addView(categoryHeader, params(-1, -2));
 
-        TextView catHeading = text("FREE VOD • ARCHIVE", 11, MUTED, true);
+        TextView catHeading = text("FREE VOD", 11, MUTED, true);
         catHeading.setLetterSpacing(0.08f);
         categoryHeader.addView(catHeading, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -6780,12 +7224,16 @@ public class MainActivity extends Activity {
                     String u = prefs.getString("url_" + name, "");
                     String src = prefs.getString("fav_src_" + name, "");
                     if (!ArchiveVodHelper.isArchiveFavourite(u, src)) continue;
-                    String id = u.replaceFirst("(?i)^archive_item:", "").trim();
+                    boolean isYt = YouTubeVodHelper.isYouTubeItem(u);
+                    String id = isYt
+                        ? YouTubeVodHelper.toItemId(u)
+                        : u.replaceFirst("(?i)^archive_item:", "").trim();
                     if (!qLow.isEmpty() && !name.toLowerCase(Locale.ROOT).contains(qLow)
                             && !id.toLowerCase(Locale.ROOT).contains(qLow)) continue;
                     String yr = prefs.getString("fav_id_" + name, "");
                     freeVodItems.add(new ArchiveVodHelper.ArchiveItem(id, name, yr,
-                        "Saved in My List from Internet Archive", "", 0L, 0.0, "Saved Free VOD"));
+                        isYt ? "Saved official YouTube channel video in My List" : "Saved in My List from Internet Archive",
+                        "", 0L, 0.0, isYt ? "YouTube Official • Saved" : "Saved Free VOD"));
                 }
                 freeVodTotalFound = freeVodItems.size();
                 itemsAdapter.notifyDataSetChanged();
@@ -6796,10 +7244,11 @@ public class MainActivity extends Activity {
                 return;
             }
 
+            boolean isYtCol = YouTubeVodHelper.isYouTubeCollection(freeVodCol);
             bannerTitle.setText(ArchiveVodHelper.collectionTitle(freeVodCol));
-            statusText.setText(append
-                ? "Loading more titles from Archive.org…"
-                : "Fetching Archive.org catalogue (" + ArchiveVodHelper.sortLabel(freeVodSort, false) + ")…");
+            statusText.setText(isYtCol
+                ? (append ? "Loading more YouTube videos…" : "Loading official YouTube channels & playlists…")
+                : (append ? "Loading more titles from Archive.org…" : "Fetching Archive.org catalogue (" + ArchiveVodHelper.sortLabel(freeVodSort, false) + ")…"));
             int offset = append ? freeVodItems.size() : 0;
             playlistExecutor.execute(() -> {
                 try {
@@ -6818,11 +7267,11 @@ public class MainActivity extends Activity {
                         catAdapter.notifyDataSetChanged();
                         itemsAdapter.notifyDataSetChanged();
                         if (freeVodItems.isEmpty()) {
-                            statusText.setText("No matching Internet Archive items found.");
+                            statusText.setText(isYtCol ? "No matching YouTube videos found." : "No matching Internet Archive items found.");
                         } else {
                             statusText.setText("Showing " + freeVodItems.size()
                                 + (freeVodTotalFound > freeVodItems.size() ? " of " + freeVodTotalFound : "")
-                                + " • " + ArchiveVodHelper.sortLabel(freeVodSort, false)
+                                + " • " + (isYtCol ? "YouTube Official" : ArchiveVodHelper.sortLabel(freeVodSort, false))
                                 + (freeVodQuery.isEmpty() ? "" : " • Query: \"" + freeVodQuery + "\""));
                         }
                         if (!append && !freeVodItems.isEmpty()) {
@@ -6832,7 +7281,8 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     runOnUiThread(() -> {
                         if (isFinishing() || contentPane.getParent() == null || seq != reqSeq[0]) return;
-                        statusText.setText("Archive.org error: " + (e.getMessage() != null ? e.getMessage() : "network unavailable"));
+                        statusText.setText((isYtCol ? "YouTube feed error: " : "Archive.org error: ")
+                            + (e.getMessage() != null ? e.getMessage() : "network unavailable"));
                     });
                 }
             });
@@ -8468,7 +8918,8 @@ public class MainActivity extends Activity {
                 fallbackNow = "TV Show • Seasons & Episodes";
             }
         } else if (isArchiveFav) {
-            fallbackNow = "Free VOD" + (streamId.isEmpty() ? "" : " • " + streamId) + " • Internet Archive";
+            String prov = YouTubeVodHelper.isYouTubeItem(url) ? "YouTube Official" : "Internet Archive";
+            fallbackNow = "Free VOD" + (streamId.isEmpty() ? "" : " • " + streamId) + " • " + prov;
         } else if (isMovieFav) {
             PlaylistStore.VodProgress prog = PlaylistStore.getVodProgress(prefs, url);
             if (prog != null && prog.watched) {
